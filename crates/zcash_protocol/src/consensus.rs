@@ -514,6 +514,8 @@ impl Parameters for MainNetwork {
             NetworkUpgrade::Heartwood => Some(BlockHeight(903_000)),
             NetworkUpgrade::Canopy => Some(BlockHeight(1_046_400)),
             NetworkUpgrade::Vault => None,
+            // Yugen (the post-quantum shielded pool): regtest and devnets only.
+            NetworkUpgrade::Yugen => None,
             NetworkUpgrade::Nu5 => Some(BlockHeight(1_687_104)),
             NetworkUpgrade::Nu6 => Some(BlockHeight(2_726_400)),
             NetworkUpgrade::Nu6_1 => Some(BlockHeight(3_146_400)),
@@ -536,6 +538,8 @@ impl Parameters for MainNetwork {
             NetworkUpgrade::Canopy => Some(BlockHeight(1_100_006)),
             // The vault upgrade: no public activation height is set yet.
             NetworkUpgrade::Vault => None,
+            // Yugen (the post-quantum shielded pool): regtest and devnets only.
+            NetworkUpgrade::Yugen => None,
             NetworkUpgrade::Nu5
             | NetworkUpgrade::Nu6
             | NetworkUpgrade::Nu6_1
@@ -568,6 +572,8 @@ impl Parameters for TestNetwork {
             NetworkUpgrade::Heartwood => Some(BlockHeight(903_800)),
             NetworkUpgrade::Canopy => Some(BlockHeight(1_028_500)),
             NetworkUpgrade::Vault => None,
+            // Yugen (the post-quantum shielded pool): regtest and devnets only.
+            NetworkUpgrade::Yugen => None,
             NetworkUpgrade::Nu5 => Some(BlockHeight(1_842_420)),
             NetworkUpgrade::Nu6 => Some(BlockHeight(2_976_000)),
             NetworkUpgrade::Nu6_1 => Some(BlockHeight(3_536_500)),
@@ -590,6 +596,8 @@ impl Parameters for TestNetwork {
             NetworkUpgrade::Heartwood => Some(BlockHeight(510_252)),
             NetworkUpgrade::Canopy => Some(BlockHeight(510_254)),
             NetworkUpgrade::Vault => None,
+            // Yugen (the post-quantum shielded pool): regtest and devnets only.
+            NetworkUpgrade::Yugen => None,
             NetworkUpgrade::Nu5
             | NetworkUpgrade::Nu6
             | NetworkUpgrade::Nu6_1
@@ -665,6 +673,14 @@ pub enum NetworkUpgrade {
     /// reads as before NU5 under it. A v4-only, Sapling-era epoch. It has no
     /// height on any public network; local networks schedule it.
     Vault,
+    /// The Ycash Yugen network upgrade: the post-quantum shielded pool
+    /// (`ycashd` `UPGRADE_YUGEN`, branch ID `0x59474e30`, ASCII "YGN0").
+    ///
+    /// Right after [`NetworkUpgrade::Vault`] and before [`NetworkUpgrade::Nu5`]:
+    /// a v4-only, Sapling-era epoch on a Vault chain. Its transactions are v4
+    /// under their own version group ([`crate::constants::YUGEN_VERSION_GROUP_ID`]).
+    /// It has no height on any public network; local networks schedule it.
+    Yugen,
     /// The [Nu5] network upgrade.
     ///
     /// [Nu5]: https://z.cash/upgrade/nu5/
@@ -699,6 +715,7 @@ impl fmt::Display for NetworkUpgrade {
             NetworkUpgrade::Heartwood => write!(f, "Heartwood"),
             NetworkUpgrade::Canopy => write!(f, "Canopy"),
             NetworkUpgrade::Vault => write!(f, "Vault"),
+            NetworkUpgrade::Yugen => write!(f, "Yugen"),
             NetworkUpgrade::Nu5 => write!(f, "Nu5"),
             NetworkUpgrade::Nu6 => write!(f, "Nu6"),
             NetworkUpgrade::Nu6_1 => write!(f, "Nu6.1"),
@@ -722,6 +739,7 @@ impl NetworkUpgrade {
             NetworkUpgrade::Heartwood => BranchId::Heartwood,
             NetworkUpgrade::Canopy => BranchId::Canopy,
             NetworkUpgrade::Vault => BranchId::Vault,
+            NetworkUpgrade::Yugen => BranchId::Yugen,
             NetworkUpgrade::Nu5 => BranchId::Nu5,
             NetworkUpgrade::Nu6 => BranchId::Nu6,
             NetworkUpgrade::Nu6_1 => BranchId::Nu6_1,
@@ -744,6 +762,7 @@ const UPGRADES_IN_ORDER: &[NetworkUpgrade] = &[
     NetworkUpgrade::Heartwood,
     NetworkUpgrade::Canopy,
     NetworkUpgrade::Vault,
+    NetworkUpgrade::Yugen,
     NetworkUpgrade::Nu5,
     NetworkUpgrade::Nu6,
     NetworkUpgrade::Nu6_1,
@@ -805,6 +824,8 @@ pub enum BranchId {
     Canopy,
     /// The consensus rules deployed by [`NetworkUpgrade::Vault`].
     Vault,
+    /// The consensus rules deployed by [`NetworkUpgrade::Yugen`].
+    Yugen,
     /// testnet-yb-slow after the shadow split: Canopy's rules under `0x57a24d5d`.
     ///
     /// Signatures commit to this id. [`BranchId::rules`] is [`BranchId::Canopy`].
@@ -841,6 +862,10 @@ const YCASH_BRANCH_ID: u32 = 0x374d_694f;
 /// Ycash's vault upgrade (`ycashd` `UPGRADE_VAULT`, Yellowback upgrade plan).
 /// Recognised in every build; no public network schedules it.
 const VAULT_BRANCH_ID: u32 = 0x6d5b_7a31;
+
+/// Ycash's Yugen upgrade (`ycashd` `UPGRADE_YUGEN`, ASCII "YGN0", yugen-spec
+/// §2 `BRANCH_ID`). Recognised in every build; no public network schedules it.
+const YUGEN_BRANCH_ID: u32 = 0x5947_4e30;
 
 /// testnet-yb-slow `UPGRADE_SHADOW` (`ycashd` `SLOW_SHADOW_BRANCH_ID`).
 const SLOW_SHADOW_BRANCH_ID: u32 = 0x57a2_4d5d;
@@ -882,6 +907,7 @@ impl TryFrom<u32> for BranchId {
             HEARTWOOD_BRANCH_ID => Ok(BranchId::Heartwood),
             CANOPY_BRANCH_ID => Ok(BranchId::Canopy),
             VAULT_BRANCH_ID => Ok(BranchId::Vault),
+            YUGEN_BRANCH_ID => Ok(BranchId::Yugen),
             SLOW_SHADOW_BRANCH_ID => Ok(BranchId::SlowShadow),
             LEGACY_SHADOW_BRANCH_ID => Ok(BranchId::LegacyShadow),
             SLOW_VAULT_BRANCH_ID => Ok(BranchId::SlowVault),
@@ -907,6 +933,7 @@ impl From<BranchId> for u32 {
             BranchId::Heartwood => HEARTWOOD_BRANCH_ID,
             BranchId::Canopy => CANOPY_BRANCH_ID,
             BranchId::Vault => VAULT_BRANCH_ID,
+            BranchId::Yugen => YUGEN_BRANCH_ID,
             BranchId::SlowShadow => SLOW_SHADOW_BRANCH_ID,
             BranchId::LegacyShadow => LEGACY_SHADOW_BRANCH_ID,
             BranchId::SlowVault => SLOW_VAULT_BRANCH_ID,
@@ -961,6 +988,7 @@ impl BranchId {
             BranchId::Heartwood => NetworkUpgrade::Heartwood,
             BranchId::Canopy => NetworkUpgrade::Canopy,
             BranchId::Vault => NetworkUpgrade::Vault,
+            BranchId::Yugen => NetworkUpgrade::Yugen,
             // The rules epoch. There is no separate network-upgrade variant for these ids.
             BranchId::SlowShadow | BranchId::LegacyShadow => NetworkUpgrade::Canopy,
             BranchId::SlowVault => NetworkUpgrade::Vault,
@@ -1023,7 +1051,7 @@ impl BranchId {
         use BranchId::*;
         match self {
             Sprout | Overwinter | Sapling | Ycash | Blossom | Heartwood | Canopy | Vault
-            | SlowShadow | LegacyShadow | SlowVault | Nu5 | Nu6 | Nu6_1 | Nu6_2 => true,
+            | Yugen | SlowShadow | LegacyShadow | SlowVault | Nu5 | Nu6 | Nu6_1 | Nu6_2 => true,
             BranchId::Nu6_3 => true,
             BranchId::Nu7 => false,
         }
@@ -1034,8 +1062,8 @@ impl BranchId {
         use BranchId::*;
         match self {
             Sprout | Overwinter => false,
-            Sapling | Ycash | Blossom | Heartwood | Canopy | Vault | SlowShadow | LegacyShadow
-            | SlowVault | Nu5 | Nu6 | Nu6_1 | Nu6_2 => true,
+            Sapling | Ycash | Blossom | Heartwood | Canopy | Vault | Yugen | SlowShadow
+            | LegacyShadow | SlowVault | Nu5 | Nu6 | Nu6_1 | Nu6_2 => true,
             BranchId::Nu6_3 => true,
             BranchId::Nu7 => true,
         }
@@ -1045,9 +1073,9 @@ impl BranchId {
     pub fn has_orchard(&self) -> bool {
         use BranchId::*;
         match self {
-            // Vault: a Sapling-era (v4) epoch on Ycash, without Orchard.
+            // Vault and Yugen: Sapling-era (v4) epochs on Ycash, without Orchard.
             Sprout | Overwinter | Sapling | Ycash | Blossom | Heartwood | Canopy | Vault
-            | SlowShadow | LegacyShadow | SlowVault => false,
+            | Yugen | SlowShadow | LegacyShadow | SlowVault => false,
             Nu5 | Nu6 | Nu6_1 | Nu6_2 => true,
             BranchId::Nu6_3 => true,
             BranchId::Nu7 => true,
@@ -1061,7 +1089,7 @@ impl BranchId {
         use BranchId::*;
         match self {
             Sprout | Overwinter | Sapling | Ycash | Blossom | Heartwood | Canopy | Vault
-            | SlowShadow | LegacyShadow | SlowVault => None,
+            | Yugen | SlowShadow | LegacyShadow | SlowVault => None,
             Nu5 | Nu6 | Nu6_1 => Some(OrchardProtocolRevision::InsecureV1),
             Nu6_2 => Some(OrchardProtocolRevision::V2),
             Nu6_3 => Some(OrchardProtocolRevision::V3),
@@ -1110,6 +1138,7 @@ pub mod testing {
             BranchId::Heartwood,
             BranchId::Canopy,
             BranchId::Vault,
+            BranchId::Yugen,
             BranchId::SlowShadow,
             BranchId::LegacyShadow,
             BranchId::SlowVault,
@@ -1181,6 +1210,7 @@ mod tests {
                 heartwood: None,
                 canopy: None,
                 vault: None,
+                yugen: None,
                 nu5: None,
                 nu6: None,
                 nu6_1: None,
@@ -1208,11 +1238,15 @@ mod tests {
     }
 
     /// Upgrades that exist in every build but that no network of this build
-    /// schedules: Vault everywhere, and in a Zcash build Ycash too.
+    /// schedules: Vault and Yugen everywhere, and in a Zcash build Ycash too.
     #[cfg(not(feature = "ycash"))]
-    const UNSCHEDULED: &[NetworkUpgrade] = &[NetworkUpgrade::Ycash, NetworkUpgrade::Vault];
+    const UNSCHEDULED: &[NetworkUpgrade] = &[
+        NetworkUpgrade::Ycash,
+        NetworkUpgrade::Vault,
+        NetworkUpgrade::Yugen,
+    ];
     #[cfg(feature = "ycash")]
-    const UNSCHEDULED: &[NetworkUpgrade] = &[NetworkUpgrade::Vault];
+    const UNSCHEDULED: &[NetworkUpgrade] = &[NetworkUpgrade::Vault, NetworkUpgrade::Yugen];
 
     #[test]
     fn nu_ordering() {
@@ -1631,7 +1665,8 @@ mod tests {
         }
     }
 
-    /// K-1: Vault comes after Canopy and before NU5 in activation order.
+    /// K-1: Vault comes after Canopy and before NU5 in activation order (with
+    /// only Yugen between Vault and NU5, `yugen_is_ordered_after_vault`).
     #[test]
     fn vault_is_ordered_before_nu5() {
         let position = |nu| UPGRADES_IN_ORDER.iter().position(|x| *x == nu).unwrap();
@@ -1639,10 +1674,7 @@ mod tests {
             position(NetworkUpgrade::Vault),
             position(NetworkUpgrade::Canopy) + 1
         );
-        assert_eq!(
-            position(NetworkUpgrade::Nu5),
-            position(NetworkUpgrade::Vault) + 1
-        );
+        assert!(position(NetworkUpgrade::Vault) < position(NetworkUpgrade::Nu5));
     }
 
     /// A local network with Vault on a Canopy-era chain (the Ycash regtest
@@ -1660,6 +1692,7 @@ mod tests {
             heartwood: Some(BlockHeight(1)),
             canopy: Some(BlockHeight(1)),
             vault: Some(BlockHeight(10)),
+            yugen: None,
             nu5: None,
             nu6: None,
             nu6_1: None,
@@ -1695,6 +1728,92 @@ mod tests {
         assert_eq!(
             BranchId::Vault.height_bounds(&network),
             Some((BlockHeight(10), Some(BlockHeight(20))))
+        );
+    }
+
+    /// Yugen: branch ID `0x59474e30` ("YGN0") round-trips in every build, the
+    /// epoch is Sapling-era without Orchard, and no public network schedules it
+    /// (ycash6 `src/consensus/upgrades.cpp`, librustzcash6 `057511f1`).
+    #[test]
+    fn yugen_is_sapling_era_without_orchard() {
+        assert_eq!(BranchId::try_from(0x5947_4e30), Ok(BranchId::Yugen));
+        assert_eq!(u32::from(BranchId::Yugen), 0x5947_4e30);
+        assert_eq!(&u32::from(BranchId::Yugen).to_be_bytes(), b"YGN0");
+        assert_eq!(
+            &crate::constants::YUGEN_VERSION_GROUP_ID.to_be_bytes(),
+            b"YGNG"
+        );
+        assert_eq!(NetworkUpgrade::Yugen.branch_id(), BranchId::Yugen);
+        assert_eq!(
+            BranchId::Yugen.network_upgrade(),
+            Some(NetworkUpgrade::Yugen)
+        );
+        assert_eq!(BranchId::Yugen.rules(), BranchId::Yugen);
+        assert_eq!(alloc::format!("{}", NetworkUpgrade::Yugen), "Yugen");
+        assert!(BranchId::Yugen.has_sprout());
+        assert!(BranchId::Yugen.has_sapling());
+        assert!(!BranchId::Yugen.has_orchard());
+        assert_eq!(BranchId::Yugen.orchard_protocol_revision(), None);
+        assert!(BranchId::Yugen.sprout_uses_groth_proofs());
+        for network in [Network::MainNetwork, Network::TestNetwork] {
+            assert_eq!(network.activation_height(NetworkUpgrade::Yugen), None);
+            assert_eq!(BranchId::Yugen.height_bounds(&network), None);
+        }
+    }
+
+    /// Yugen comes right after Vault (ycash6 `UPGRADE_YUGEN` after
+    /// `UPGRADE_VAULT`) and before NU5.
+    #[test]
+    fn yugen_is_ordered_after_vault() {
+        let position = |nu| UPGRADES_IN_ORDER.iter().position(|x| *x == nu).unwrap();
+        assert_eq!(
+            position(NetworkUpgrade::Yugen),
+            position(NetworkUpgrade::Vault) + 1
+        );
+        assert_eq!(
+            position(NetworkUpgrade::Nu5),
+            position(NetworkUpgrade::Yugen) + 1
+        );
+    }
+
+    /// A local network with Vault and then Yugen on a Canopy-era chain (the
+    /// ycash6 `yugen_activation.py` shape: Vault at 16, Yugen at 32).
+    #[test]
+    #[cfg(feature = "local-consensus")]
+    fn local_yugen_epoch() {
+        use crate::local_consensus::LocalNetwork;
+
+        let network = LocalNetwork {
+            overwinter: Some(BlockHeight(1)),
+            sapling: Some(BlockHeight(1)),
+            ycash: Some(BlockHeight(1)),
+            blossom: Some(BlockHeight(1)),
+            heartwood: Some(BlockHeight(1)),
+            canopy: Some(BlockHeight(1)),
+            vault: Some(BlockHeight(16)),
+            yugen: Some(BlockHeight(32)),
+            nu5: None,
+            nu6: None,
+            nu6_1: None,
+            nu6_2: None,
+            nu6_3: None,
+            nu7: None,
+        };
+        assert_eq!(
+            BranchId::for_height(&network, BlockHeight(31)),
+            BranchId::Vault
+        );
+        assert_eq!(
+            BranchId::for_height(&network, BlockHeight(32)),
+            BranchId::Yugen
+        );
+        assert_eq!(
+            BranchId::Vault.height_bounds(&network),
+            Some((BlockHeight(16), Some(BlockHeight(32))))
+        );
+        assert_eq!(
+            BranchId::Yugen.height_bounds(&network),
+            Some((BlockHeight(32), None))
         );
     }
 }
