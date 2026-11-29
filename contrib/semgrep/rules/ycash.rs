@@ -9,7 +9,9 @@ fn second_definition() -> u32 {
     let vault = 0x6d5b_7a31;
     // ruleid: ycash.consensus.branch-id-literal-outside-definition
     let ycash = 0x374D694Fu32;
-    vault ^ ycash
+    // ruleid: ycash.consensus.branch-id-literal-outside-definition
+    let yugen = 0x5947_4e30;
+    vault ^ ycash ^ yugen
 }
 
 fn named_in_prose() -> u32 {
@@ -21,4 +23,6 @@ fn named_in_prose() -> u32 {
 fn pinned_by_a_test() {
     // ok: ycash.consensus.branch-id-literal-outside-definition
     assert_eq!(u32::from(BranchId::Vault), 0x6d5b7a31);
+    // ok: ycash.consensus.branch-id-literal-outside-definition
+    assert_eq!(u32::from(BranchId::Yugen), 0x59474e30);
 }
