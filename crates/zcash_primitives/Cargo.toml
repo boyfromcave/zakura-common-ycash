@@ -49,6 +49,8 @@ incrementalmerkletree = { version = "0.8.2", features = ["legacy-api", "test-dep
 orchard = { workspace = true, features = ["test-dependencies", "zip32-addresses"] }
 proptest = ">=1,<1.7"
 rand = "0.10"
+# Ycash: the ycash6 Yugen transaction vectors (src/transaction/tests/yugen.rs).
+serde_json = "1.0"
 sapling = { workspace = true, features = ["pinned-vk-only", "test-dependencies", "zip32-addresses"] }
 transparent = { workspace = true, features = ["test-dependencies"] }
 zcash_protocol = { workspace = true, features = ["local-consensus", "test-dependencies"] }

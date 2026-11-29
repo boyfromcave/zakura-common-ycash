@@ -9,6 +9,9 @@ pub mod sighash_v6;
 
 pub mod txid;
 
+#[cfg(feature = "ycash")]
+pub mod yugen;
+
 #[cfg(any(test, feature = "test-dependencies"))]
 pub mod tests;
 
@@ -190,6 +193,7 @@ impl TxVersion {
             | BranchId::Heartwood
             | BranchId::Canopy
             | BranchId::Vault
+            | BranchId::Yugen
             | BranchId::SlowShadow
             | BranchId::LegacyShadow
             | BranchId::SlowVault => TxVersion::V4,
@@ -213,22 +217,24 @@ impl TxVersion {
             TxVersion::V3 => consensus_branch_id == Overwinter,
             TxVersion::V4 => match consensus_branch_id {
                 Sprout | Overwinter => false,
-                Sapling | Ycash | Blossom | Heartwood | Canopy | Vault | SlowShadow
+                Sapling | Ycash | Blossom | Heartwood | Canopy | Vault | Yugen | SlowShadow
                 | LegacyShadow | SlowVault | Nu5 | Nu6 | Nu6_1 | Nu6_2 => true,
                 Nu6_3 => true,
                 Nu7 => false, // ZIP 2003
             },
             TxVersion::V5 => match consensus_branch_id {
-                // Vault: v4 only (ycashd rejects v5 under Vault).
+                // Vault and Yugen: v4 only (ycashd rejects v5 under Vault and Yugen).
                 Sprout | Overwinter | Sapling | Ycash | Blossom | Heartwood | Canopy | Vault
-                | SlowShadow | LegacyShadow | SlowVault => false,
+                | Yugen | SlowShadow | LegacyShadow | SlowVault => false,
                 Nu5 | Nu6 | Nu6_1 | Nu6_2 => true,
                 Nu6_3 => true,
                 Nu7 => true,
             },
             TxVersion::V6 => match consensus_branch_id {
                 Sprout | Overwinter | Sapling | Ycash | Blossom | Heartwood | Canopy | Vault
-                | SlowShadow | LegacyShadow | SlowVault | Nu5 | Nu6 | Nu6_1 | Nu6_2 => false,
+                | Yugen | SlowShadow | LegacyShadow | SlowVault | Nu5 | Nu6 | Nu6_1 | Nu6_2 => {
+                    false
+                }
                 Nu6_3 => true, // Ironwood / NU6.3
                 Nu7 => true,   // ZIP 230 or ZIP 248, whichever is chosen for activation
             },
@@ -314,6 +320,10 @@ pub struct TransactionData<A: Authorization> {
     sapling_bundle: Option<sapling::Bundle<A::SaplingAuth, ZatBalance>>,
     orchard_bundle: Option<orchard::bundle::Bundle<A::OrchardAuth, ZatBalance>>,
     ironwood_bundle: Option<orchard::bundle::Bundle<A::OrchardAuth, ZatBalance>>,
+    /// Ycash: the Yugen field, present exactly when the transaction is a v4 transaction under
+    /// the Yugen version group (`yugen`).
+    #[cfg(feature = "ycash")]
+    yugen: Option<yugen::YugenField>,
 }
 
 impl Clone for TransactionData<Authorized> {
@@ -328,6 +338,8 @@ impl Clone for TransactionData<Authorized> {
             sapling_bundle: self.sapling_bundle.clone(),
             orchard_bundle: self.orchard_bundle.clone(),
             ironwood_bundle: self.ironwood_bundle.clone(),
+            #[cfg(feature = "ycash")]
+            yugen: self.yugen.clone(),
         }
     }
 }
@@ -367,6 +379,8 @@ impl<A: Authorization> TransactionData<A> {
             sapling_bundle,
             orchard_bundle,
             ironwood_bundle: None,
+            #[cfg(feature = "ycash")]
+            yugen: None,
         }
     }
 
@@ -402,6 +416,8 @@ impl<A: Authorization> TransactionData<A> {
             sapling_bundle,
             orchard_bundle,
             ironwood_bundle,
+            #[cfg(feature = "ycash")]
+            yugen: None,
         }
     }
 
@@ -441,6 +457,21 @@ impl<A: Authorization> TransactionData<A> {
 
     pub fn ironwood_bundle(&self) -> Option<&orchard::Bundle<A::OrchardAuth, ZatBalance>> {
         self.ironwood_bundle.as_ref()
+    }
+
+    /// Ycash: the Yugen field, if this is a Yugen transaction (v4 under the Yugen version
+    /// group).
+    #[cfg(feature = "ycash")]
+    pub fn yugen(&self) -> Option<&yugen::YugenField> {
+        self.yugen.as_ref()
+    }
+
+    /// Ycash: sets the Yugen field. With a field, the transaction serializes and signs as a
+    /// Yugen transaction, which must be [`TxVersion::V4`].
+    #[cfg(feature = "ycash")]
+    pub fn with_yugen(mut self, field: Option<yugen::YugenField>) -> Self {
+        self.yugen = field;
+        self
     }
 
     /// Returns the total fees paid by the transaction, given a function that can be used to
@@ -552,6 +583,8 @@ impl<A: Authorization> TransactionData<A> {
             sapling_bundle: f_sapling(self.sapling_bundle),
             orchard_bundle: f_orchard(self.orchard_bundle),
             ironwood_bundle: f_orchard(self.ironwood_bundle),
+            #[cfg(feature = "ycash")]
+            yugen: self.yugen,
         }
     }
 
@@ -589,6 +622,8 @@ impl<A: Authorization> TransactionData<A> {
             sapling_bundle: f_sapling(self.sapling_bundle)?,
             orchard_bundle: f_orchard(self.orchard_bundle)?,
             ironwood_bundle: f_orchard(self.ironwood_bundle)?,
+            #[cfg(feature = "ycash")]
+            yugen: self.yugen,
         })
     }
 
@@ -630,6 +665,8 @@ impl<A: Authorization> TransactionData<A> {
                     |f, a| f.map_authorization(a),
                 )
             }),
+            #[cfg(feature = "ycash")]
+            yugen: self.yugen,
         }
     }
 }
@@ -668,6 +705,11 @@ impl Transaction {
             txid: TxId::from_bytes([0; 32]),
             data,
         };
+        #[cfg(feature = "ycash")]
+        if let Some(field) = tx.data.yugen.as_ref() {
+            tx.txid = yugen::txid(&tx, field)?;
+            return Ok(tx);
+        }
         let mut writer = HashWriter::default();
         tx.write(&mut writer)?;
         tx.txid = TxId::from_bytes(writer.into_hash().into());
@@ -705,9 +747,16 @@ impl Transaction {
     pub fn read<R: Read>(reader: R, consensus_branch_id: BranchId) -> io::Result<Self> {
         let mut reader = HashReader::new(reader);
 
+        #[cfg(not(feature = "ycash"))]
         let version = TxVersion::read(&mut reader)?;
+        #[cfg(feature = "ycash")]
+        let (version, is_yugen) = yugen::read_version(&mut reader)?;
         match version {
             TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 => {
+                #[cfg(feature = "ycash")]
+                if is_yugen {
+                    return yugen::read(reader.into_base_reader(), consensus_branch_id);
+                }
                 Self::read_v4(reader, version, consensus_branch_id)
             }
             TxVersion::V5 => Self::read_v5(reader.into_base_reader(), version),
@@ -787,6 +836,8 @@ impl Transaction {
                 }),
                 orchard_bundle: None,
                 ironwood_bundle: None,
+                #[cfg(feature = "ycash")]
+                yugen: None,
             },
         })
     }
@@ -833,6 +884,8 @@ impl Transaction {
             sapling_bundle,
             orchard_bundle,
             ironwood_bundle: None,
+            #[cfg(feature = "ycash")]
+            yugen: None,
         };
 
         Ok(Self::from_data_v5(data))
@@ -864,6 +917,8 @@ impl Transaction {
             sapling_bundle,
             orchard_bundle,
             ironwood_bundle,
+            #[cfg(feature = "ycash")]
+            yugen: None,
         };
 
         Ok(Self::from_data_v6(data))
@@ -924,7 +979,10 @@ impl Transaction {
             ));
         }
 
+        #[cfg(not(feature = "ycash"))]
         self.version.write(&mut writer)?;
+        #[cfg(feature = "ycash")]
+        yugen::write_version(self.version, self.yugen.as_ref(), &mut writer)?;
 
         self.write_transparent(&mut writer)?;
         writer.write_u32_le(self.lock_time)?;
@@ -952,6 +1010,12 @@ impl Transaction {
             && let Some(bundle) = self.sapling_bundle.as_ref()
         {
             writer.write_all(&<[u8; 64]>::from(bundle.authorization().binding_sig))?;
+        }
+
+        // Ycash: the Yugen field serializes last (ycashd `isYugenV4`).
+        #[cfg(feature = "ycash")]
+        if let Some(field) = self.yugen.as_ref() {
+            field.write(&mut writer)?;
         }
 
         Ok(())
@@ -1148,6 +1212,7 @@ pub mod testing {
             | BranchId::Heartwood
             | BranchId::Canopy
             | BranchId::Vault
+            | BranchId::Yugen
             | BranchId::SlowShadow
             | BranchId::LegacyShadow
             | BranchId::SlowVault => Just(TxVersion::V4).boxed(),
@@ -1182,6 +1247,8 @@ pub mod testing {
                 sapling_bundle,
                 orchard_bundle,
                 ironwood_bundle,
+                #[cfg(feature = "ycash")]
+                yugen: None,
             }
         }
     }

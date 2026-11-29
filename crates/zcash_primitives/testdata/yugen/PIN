@@ -1,0 +1,6 @@
+# A byte-identical copy of the ycash6 shared Yugen transaction vectors (kogany Yugen M5 plan, package
+# YV; ground rule 4: consumed unmodified, never generated here). Source: ycash6 83936376f
+# (branch yv/vectors, off upgrade/yugen 2e17f797b), src/gtest/data/yugen-vectors/, equal to its
+# SHA256SUMS. Never edit; a change is a PIN bump.
+# sha256  path  ycash6-path
+aba73afb3f12c0e288c945a977748cf4ebd6290df6817331af60dfde37e53715  transactions.json  src/gtest/data/yugen-vectors/transactions.json

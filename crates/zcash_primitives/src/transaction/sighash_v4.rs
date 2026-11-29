@@ -147,7 +147,10 @@ pub fn v4_signature_hash<
             .to_state();
 
         h.update(&tx.version.header().to_le_bytes());
+        #[cfg(not(feature = "ycash"))]
         h.update(&tx.version.version_group_id().to_le_bytes());
+        #[cfg(feature = "ycash")]
+        h.update(&super::yugen::version_group_id(tx.version, tx.yugen.as_ref()).to_le_bytes());
         update_hash!(
             h,
             hash_type & SIGHASH_ANYONECANPAY == 0,
@@ -226,6 +229,12 @@ pub fn v4_signature_hash<
         h.update(&u32::from(tx.expiry_height).to_le_bytes());
         if tx.version.has_sapling() {
             h.update(&tx.sapling_value_balance().to_i64_le_bytes());
+        }
+        // Ycash: hashYugen after the value balance, before the hash type (ycashd
+        // `SignatureHash`, every hash type).
+        #[cfg(feature = "ycash")]
+        if let Some(field) = tx.yugen.as_ref() {
+            h.update(field.hash_yugen().as_bytes());
         }
         h.update(&u32::from(hash_type).to_le_bytes());
 

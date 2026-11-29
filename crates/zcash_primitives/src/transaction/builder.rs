@@ -1693,6 +1693,9 @@ impl<P: consensus::Parameters, U: sapling::builder::ProverProgress> Builder<P, U
             sapling_bundle,
             orchard_bundle,
             ironwood_bundle,
+            // The builder does not construct Yugen transactions.
+            #[cfg(feature = "ycash")]
+            yugen: None,
         };
 
         //
@@ -1808,6 +1811,8 @@ impl<P: consensus::Parameters, U: sapling::builder::ProverProgress> Builder<P, U
             sapling_bundle,
             orchard_bundle,
             ironwood_bundle,
+            #[cfg(feature = "ycash")]
+            yugen: unauthed_tx.yugen,
         };
 
         // The unwrap() here is safe because the txid hashing
@@ -2302,6 +2307,7 @@ mod tests {
             heartwood: Some(BlockHeight::from_u32(4)),
             canopy: Some(BlockHeight::from_u32(5)),
             vault: None,
+            yugen: None,
             nu5: Some(BlockHeight::from_u32(6)),
             nu6: Some(BlockHeight::from_u32(7)),
             nu6_1: Some(BlockHeight::from_u32(8)),
@@ -2323,6 +2329,7 @@ mod tests {
             heartwood: Some(BlockHeight::from_u32(4)),
             canopy: Some(BlockHeight::from_u32(5)),
             vault: None,
+            yugen: None,
             nu5: Some(BlockHeight::from_u32(6)),
             nu6: Some(BlockHeight::from_u32(7)),
             nu6_1: Some(BlockHeight::from_u32(8)),
