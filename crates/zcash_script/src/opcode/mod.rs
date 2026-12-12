@@ -1313,11 +1313,16 @@ impl Evaluable for PossiblyBad {
         state: interpreter::State,
     ) -> Result<interpreter::State, interpreter::Error> {
         match self {
-            // Ycash: 0xc0–0xc2 stay bad opcodes unless the vault flag is set, see `vault`.
-            Self::Bad(Bad::Unknown(b)) if flags.contains(interpreter::Flags::Vault) => {
+            // Ycash: 0xc0 and 0xc1 stay bad opcodes unless the vault flag is set, and 0xc2 unless
+            // the post-quantum flag is set, see `vault`.
+            Self::Bad(Bad::Unknown(b))
+                if flags.intersects(interpreter::Flags::Vault | interpreter::Flags::Pq) =>
+            {
                 match crate::vault::VaultOp::decode(*b) {
-                    Some(op) => crate::vault::eval(op, flags, script, checker, state),
-                    None => Bad::Unknown(*b).eval(state),
+                    Some(op) if flags.contains(op.flag()) => {
+                        crate::vault::eval(op, flags, script, checker, state)
+                    }
+                    _ => Bad::Unknown(*b).eval(state),
                 }
             }
             Self::Bad(bad) => bad.eval(state),

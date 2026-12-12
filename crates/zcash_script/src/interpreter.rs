@@ -208,16 +208,22 @@ bitflags::bitflags! {
         /// fails. Without it, 0xb2 is `OP_NOP3` exactly as upstream.
         const CHECKSEQUENCEVERIFY = 1 << 10;
 
-        /// Evaluate `OP_CHECKSETSIG` (0xc0), `OP_CHECKSETDORMANT` (0xc1) and `OP_CHECKPQSIG` (0xc2),
-        /// the Ycash vault primitive's opcodes (ycash6 `SCRIPT_VERIFY_VAULT`). Without it all three
-        /// are bad opcodes exactly as upstream. 0xbb–0xbf are never assigned.
+        /// Evaluate `OP_CHECKSETSIG` (0xc0) and `OP_CHECKSETDORMANT` (0xc1), the Ycash vault
+        /// primitive's set opcodes (ycash6 `SCRIPT_VERIFY_VAULT`). Without it both are bad opcodes
+        /// exactly as upstream. `OP_CHECKPQSIG` (0xc2) has its own flag, [`Flags::Pq`].
+        /// 0xbb–0xbf are never assigned.
         const Vault = 1 << 11;
 
         /// Admit `OP_CHECKPQSIG` scheme 0x02 (FN-DSA-512, Falcon). Only meaningful beside
-        /// [`Flags::Vault`], and set from the network's Falcon height (ycash6
+        /// [`Flags::Pq`], and set from the network's Falcon height (ycash6
         /// `SCRIPT_VERIFY_PQ_FALCON`). Without it scheme 0x02 fails with [`Error::PqScheme`];
         /// scheme 0x01 (SLH-DSA) needs no flag of its own.
         const PqFalcon = 1 << 12;
+
+        /// Evaluate `OP_CHECKPQSIG` (0xc2), the post-quantum signature opcode of the PQREADY
+        /// upgrade (ycash6 `SCRIPT_VERIFY_PQ`). Without it 0xc2 is a bad opcode exactly as
+        /// upstream, whether or not [`Flags::Vault`] is set.
+        const Pq = 1 << 13;
     }
 }
 
