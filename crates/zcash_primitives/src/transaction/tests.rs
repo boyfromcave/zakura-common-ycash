@@ -1190,6 +1190,17 @@ fn vault_transactions_stay_v4() {
     assert!(TxVersion::V5.valid_in_branch(BranchId::Nu5));
 }
 
+/// The PQREADY epoch is v4-only, as Vault is, under either of its ids.
+#[test]
+fn pqready_transactions_stay_v4() {
+    for branch in [BranchId::PqReady, BranchId::SlowPqReady] {
+        assert_eq!(TxVersion::suggested_for_branch(branch), TxVersion::V4);
+        assert!(TxVersion::V4.valid_in_branch(branch));
+        assert!(!TxVersion::V5.valid_in_branch(branch));
+        assert!(!TxVersion::V6.valid_in_branch(branch));
+    }
+}
+
 /// Replaces the single occurrence of `old` in `data` with `new`.
 #[cfg(test)]
 fn replace_once(data: &[u8], old: &[u8; 32], new: &[u8; 32]) -> Vec<u8> {
