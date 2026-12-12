@@ -27,6 +27,7 @@ use crate::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters};
 ///         blossom: Some(BlockHeight::from_u32(1)),
 ///         heartwood: Some(BlockHeight::from_u32(1)),
 ///         canopy: Some(BlockHeight::from_u32(1)),
+///         pqready: None,
 ///         vault: None,
 ///         yugen: None,
 ///         nu5: Some(BlockHeight::from_u32(1)),
@@ -47,6 +48,8 @@ pub struct LocalNetwork {
     pub blossom: Option<BlockHeight>,
     pub heartwood: Option<BlockHeight>,
     pub canopy: Option<BlockHeight>,
+    /// Ycash's PQREADY upgrade (right before Vault); `None` on a Zcash regtest.
+    pub pqready: Option<BlockHeight>,
     /// Ycash's vault upgrade (ordered before NU5); `None` on a Zcash regtest.
     pub vault: Option<BlockHeight>,
     /// Ycash's Yugen upgrade (right after Vault); `None` on a Zcash regtest.
@@ -73,6 +76,7 @@ impl Parameters for LocalNetwork {
             NetworkUpgrade::Blossom => self.blossom,
             NetworkUpgrade::Heartwood => self.heartwood,
             NetworkUpgrade::Canopy => self.canopy,
+            NetworkUpgrade::PqReady => self.pqready,
             NetworkUpgrade::Vault => self.vault,
             NetworkUpgrade::Yugen => self.yugen,
             NetworkUpgrade::Nu5 => self.nu5,
@@ -114,6 +118,7 @@ mod tests {
             blossom: Some(expected_blossom),
             heartwood: Some(expected_heartwood),
             canopy: Some(expected_canopy),
+            pqready: None,
             vault: None,
             yugen: None,
             nu5: Some(expected_nu5),
@@ -159,6 +164,7 @@ mod tests {
             blossom: Some(expected_blossom),
             heartwood: Some(expected_heartwood),
             canopy: Some(expected_canopy),
+            pqready: None,
             vault: None,
             yugen: None,
             nu5: Some(expected_nu5),
@@ -236,6 +242,7 @@ mod tests {
             blossom: Some(expected_blossom),
             heartwood: Some(expected_heartwood),
             canopy: Some(expected_canopy),
+            pqready: None,
             vault: None,
             yugen: None,
             nu5: Some(expected_nu5),

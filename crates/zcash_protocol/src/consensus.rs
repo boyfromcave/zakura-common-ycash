@@ -513,6 +513,7 @@ impl Parameters for MainNetwork {
             NetworkUpgrade::Blossom => Some(BlockHeight(653_600)),
             NetworkUpgrade::Heartwood => Some(BlockHeight(903_000)),
             NetworkUpgrade::Canopy => Some(BlockHeight(1_046_400)),
+            NetworkUpgrade::PqReady => None,
             NetworkUpgrade::Vault => None,
             // Yugen (the post-quantum shielded pool): regtest and devnets only.
             NetworkUpgrade::Yugen => None,
@@ -536,6 +537,8 @@ impl Parameters for MainNetwork {
             NetworkUpgrade::Blossom => Some(BlockHeight(1_100_000)),
             NetworkUpgrade::Heartwood => Some(BlockHeight(1_100_003)),
             NetworkUpgrade::Canopy => Some(BlockHeight(1_100_006)),
+            // PQREADY: no public activation height is set yet.
+            NetworkUpgrade::PqReady => None,
             // The vault upgrade: no public activation height is set yet.
             NetworkUpgrade::Vault => None,
             // Yugen (the post-quantum shielded pool): regtest and devnets only.
@@ -571,6 +574,7 @@ impl Parameters for TestNetwork {
             NetworkUpgrade::Blossom => Some(BlockHeight(584_000)),
             NetworkUpgrade::Heartwood => Some(BlockHeight(903_800)),
             NetworkUpgrade::Canopy => Some(BlockHeight(1_028_500)),
+            NetworkUpgrade::PqReady => None,
             NetworkUpgrade::Vault => None,
             // Yugen (the post-quantum shielded pool): regtest and devnets only.
             NetworkUpgrade::Yugen => None,
@@ -595,6 +599,7 @@ impl Parameters for TestNetwork {
             NetworkUpgrade::Blossom => Some(BlockHeight(510_250)),
             NetworkUpgrade::Heartwood => Some(BlockHeight(510_252)),
             NetworkUpgrade::Canopy => Some(BlockHeight(510_254)),
+            NetworkUpgrade::PqReady => None,
             NetworkUpgrade::Vault => None,
             // Yugen (the post-quantum shielded pool): regtest and devnets only.
             NetworkUpgrade::Yugen => None,
@@ -665,6 +670,15 @@ pub enum NetworkUpgrade {
     ///
     /// [Canopy]: https://z.cash/upgrade/canopy/
     Canopy,
+    /// The Ycash PQREADY network upgrade: post-quantum signatures and addresses
+    /// (`ycashd` `UPGRADE_PQREADY`, branch ID `0x50515231`, ASCII "PQR1").
+    ///
+    /// Right before [`NetworkUpgrade::Vault`]: a v4-only, Sapling-era epoch on a
+    /// Canopy-era chain. It carries `OP_CHECKPQSIG` and the post-quantum
+    /// templates; the vault primitive stays with Vault. It has no height on any
+    /// public network; local networks schedule it. When it shares a height with
+    /// Vault, Vault's branch ID is the one in force.
+    PqReady,
     /// The Ycash Vault network upgrade: the vault lock/unlock primitive
     /// (`ycashd` `UPGRADE_VAULT`, branch ID `0x6d5b7a31`).
     ///
@@ -714,6 +728,7 @@ impl fmt::Display for NetworkUpgrade {
             NetworkUpgrade::Blossom => write!(f, "Blossom"),
             NetworkUpgrade::Heartwood => write!(f, "Heartwood"),
             NetworkUpgrade::Canopy => write!(f, "Canopy"),
+            NetworkUpgrade::PqReady => write!(f, "PqReady"),
             NetworkUpgrade::Vault => write!(f, "Vault"),
             NetworkUpgrade::Yugen => write!(f, "Yugen"),
             NetworkUpgrade::Nu5 => write!(f, "Nu5"),
@@ -738,6 +753,7 @@ impl NetworkUpgrade {
             NetworkUpgrade::Blossom => BranchId::Blossom,
             NetworkUpgrade::Heartwood => BranchId::Heartwood,
             NetworkUpgrade::Canopy => BranchId::Canopy,
+            NetworkUpgrade::PqReady => BranchId::PqReady,
             NetworkUpgrade::Vault => BranchId::Vault,
             NetworkUpgrade::Yugen => BranchId::Yugen,
             NetworkUpgrade::Nu5 => BranchId::Nu5,
@@ -761,6 +777,7 @@ const UPGRADES_IN_ORDER: &[NetworkUpgrade] = &[
     NetworkUpgrade::Blossom,
     NetworkUpgrade::Heartwood,
     NetworkUpgrade::Canopy,
+    NetworkUpgrade::PqReady,
     NetworkUpgrade::Vault,
     NetworkUpgrade::Yugen,
     NetworkUpgrade::Nu5,
@@ -822,6 +839,8 @@ pub enum BranchId {
     Heartwood,
     /// The consensus rules deployed by [`NetworkUpgrade::Canopy`].
     Canopy,
+    /// The consensus rules deployed by [`NetworkUpgrade::PqReady`].
+    PqReady,
     /// The consensus rules deployed by [`NetworkUpgrade::Vault`].
     Vault,
     /// The consensus rules deployed by [`NetworkUpgrade::Yugen`].
@@ -834,6 +853,11 @@ pub enum BranchId {
     ///
     /// Signatures commit to this id. [`BranchId::rules`] is [`BranchId::Canopy`].
     LegacyShadow,
+    /// testnet-yb-slow's PQREADY epoch: PQREADY's rules under `0xca64035f`, never mainnet's
+    /// `0x50515231`.
+    ///
+    /// [`BranchId::rules`] is [`BranchId::PqReady`].
+    SlowPqReady,
     /// testnet-yb-slow's Vault epoch: Vault's rules under `0xe1f1cc08`, never mainnet's
     /// `0x6d5b7a31`.
     ///
@@ -859,6 +883,10 @@ const NU7_BRANCH_ID: u32 = 0x7719_0ad9;
 /// every build; no Zcash network schedules it.
 const YCASH_BRANCH_ID: u32 = 0x374d_694f;
 
+/// Ycash's PQREADY upgrade (`ycashd` `UPGRADE_PQREADY`, ASCII "PQR1").
+/// Recognised in every build; no public network schedules it.
+const PQREADY_BRANCH_ID: u32 = 0x5051_5231;
+
 /// Ycash's vault upgrade (`ycashd` `UPGRADE_VAULT`, Yellowback upgrade plan).
 /// Recognised in every build; no public network schedules it.
 const VAULT_BRANCH_ID: u32 = 0x6d5b_7a31;
@@ -871,6 +899,8 @@ const YUGEN_BRANCH_ID: u32 = 0x5947_4e30;
 const SLOW_SHADOW_BRANCH_ID: u32 = 0x57a2_4d5d;
 /// testnet-legacy `UPGRADE_SHADOW` (`ycashd` `LEGACY_SHADOW_BRANCH_ID`).
 const LEGACY_SHADOW_BRANCH_ID: u32 = 0x3570_6728;
+/// testnet-yb-slow `UPGRADE_PQREADY` (`ycashd` `SLOW_PQREADY_BRANCH_ID`).
+const SLOW_PQREADY_BRANCH_ID: u32 = 0xca64_035f;
 /// testnet-yb-slow `UPGRADE_VAULT` (`ycashd` `SLOW_VAULT_BRANCH_ID`).
 const SLOW_VAULT_BRANCH_ID: u32 = 0xe1f1_cc08;
 
@@ -906,10 +936,12 @@ impl TryFrom<u32> for BranchId {
             BLOSSOM_BRANCH_ID => Ok(BranchId::Blossom),
             HEARTWOOD_BRANCH_ID => Ok(BranchId::Heartwood),
             CANOPY_BRANCH_ID => Ok(BranchId::Canopy),
+            PQREADY_BRANCH_ID => Ok(BranchId::PqReady),
             VAULT_BRANCH_ID => Ok(BranchId::Vault),
             YUGEN_BRANCH_ID => Ok(BranchId::Yugen),
             SLOW_SHADOW_BRANCH_ID => Ok(BranchId::SlowShadow),
             LEGACY_SHADOW_BRANCH_ID => Ok(BranchId::LegacyShadow),
+            SLOW_PQREADY_BRANCH_ID => Ok(BranchId::SlowPqReady),
             SLOW_VAULT_BRANCH_ID => Ok(BranchId::SlowVault),
             NU5_BRANCH_ID => Ok(BranchId::Nu5),
             0xc8e7_1055 => Ok(BranchId::Nu6),
@@ -932,10 +964,12 @@ impl From<BranchId> for u32 {
             BranchId::Blossom => BLOSSOM_BRANCH_ID,
             BranchId::Heartwood => HEARTWOOD_BRANCH_ID,
             BranchId::Canopy => CANOPY_BRANCH_ID,
+            BranchId::PqReady => PQREADY_BRANCH_ID,
             BranchId::Vault => VAULT_BRANCH_ID,
             BranchId::Yugen => YUGEN_BRANCH_ID,
             BranchId::SlowShadow => SLOW_SHADOW_BRANCH_ID,
             BranchId::LegacyShadow => LEGACY_SHADOW_BRANCH_ID,
+            BranchId::SlowPqReady => SLOW_PQREADY_BRANCH_ID,
             BranchId::SlowVault => SLOW_VAULT_BRANCH_ID,
             BranchId::Nu5 => NU5_BRANCH_ID,
             BranchId::Nu6 => 0xc8e7_1055,
@@ -965,10 +999,12 @@ impl BranchId {
 
     /// The consensus rules this id stands for.
     ///
-    /// The shadow-fork ids commit to themselves in signatures and stand for Canopy or Vault.
+    /// The shadow-fork ids commit to themselves in signatures and stand for Canopy, PQREADY
+    /// or Vault.
     pub fn rules(self) -> Self {
         match self {
             BranchId::SlowShadow | BranchId::LegacyShadow => BranchId::Canopy,
+            BranchId::SlowPqReady => BranchId::PqReady,
             BranchId::SlowVault => BranchId::Vault,
             other => other,
         }
@@ -987,10 +1023,12 @@ impl BranchId {
             BranchId::Blossom => NetworkUpgrade::Blossom,
             BranchId::Heartwood => NetworkUpgrade::Heartwood,
             BranchId::Canopy => NetworkUpgrade::Canopy,
+            BranchId::PqReady => NetworkUpgrade::PqReady,
             BranchId::Vault => NetworkUpgrade::Vault,
             BranchId::Yugen => NetworkUpgrade::Yugen,
             // The rules epoch. There is no separate network-upgrade variant for these ids.
             BranchId::SlowShadow | BranchId::LegacyShadow => NetworkUpgrade::Canopy,
+            BranchId::SlowPqReady => NetworkUpgrade::PqReady,
             BranchId::SlowVault => NetworkUpgrade::Vault,
             BranchId::Nu5 => NetworkUpgrade::Nu5,
             BranchId::Nu6 => NetworkUpgrade::Nu6,
@@ -1050,8 +1088,9 @@ impl BranchId {
     pub fn has_sprout(&self) -> bool {
         use BranchId::*;
         match self {
-            Sprout | Overwinter | Sapling | Ycash | Blossom | Heartwood | Canopy | Vault
-            | Yugen | SlowShadow | LegacyShadow | SlowVault | Nu5 | Nu6 | Nu6_1 | Nu6_2 => true,
+            Sprout | Overwinter | Sapling | Ycash | Blossom | Heartwood | Canopy | PqReady
+            | Vault | Yugen | SlowShadow | LegacyShadow | SlowPqReady | SlowVault | Nu5 | Nu6
+            | Nu6_1 | Nu6_2 => true,
             BranchId::Nu6_3 => true,
             BranchId::Nu7 => false,
         }
@@ -1062,8 +1101,10 @@ impl BranchId {
         use BranchId::*;
         match self {
             Sprout | Overwinter => false,
-            Sapling | Ycash | Blossom | Heartwood | Canopy | Vault | Yugen | SlowShadow
-            | LegacyShadow | SlowVault | Nu5 | Nu6 | Nu6_1 | Nu6_2 => true,
+            Sapling | Ycash | Blossom | Heartwood | Canopy | PqReady | Vault | Yugen
+            | SlowShadow | LegacyShadow | SlowPqReady | SlowVault | Nu5 | Nu6 | Nu6_1 | Nu6_2 => {
+                true
+            }
             BranchId::Nu6_3 => true,
             BranchId::Nu7 => true,
         }
@@ -1073,9 +1114,9 @@ impl BranchId {
     pub fn has_orchard(&self) -> bool {
         use BranchId::*;
         match self {
-            // Vault and Yugen: Sapling-era (v4) epochs on Ycash, without Orchard.
-            Sprout | Overwinter | Sapling | Ycash | Blossom | Heartwood | Canopy | Vault
-            | Yugen | SlowShadow | LegacyShadow | SlowVault => false,
+            // PQREADY, Vault and Yugen: Sapling-era (v4) epochs on Ycash, without Orchard.
+            Sprout | Overwinter | Sapling | Ycash | Blossom | Heartwood | Canopy | PqReady
+            | Vault | Yugen | SlowShadow | LegacyShadow | SlowPqReady | SlowVault => false,
             Nu5 | Nu6 | Nu6_1 | Nu6_2 => true,
             BranchId::Nu6_3 => true,
             BranchId::Nu7 => true,
@@ -1088,8 +1129,8 @@ impl BranchId {
     pub fn orchard_protocol_revision(&self) -> Option<OrchardProtocolRevision> {
         use BranchId::*;
         match self {
-            Sprout | Overwinter | Sapling | Ycash | Blossom | Heartwood | Canopy | Vault
-            | Yugen | SlowShadow | LegacyShadow | SlowVault => None,
+            Sprout | Overwinter | Sapling | Ycash | Blossom | Heartwood | Canopy | PqReady
+            | Vault | Yugen | SlowShadow | LegacyShadow | SlowPqReady | SlowVault => None,
             Nu5 | Nu6 | Nu6_1 => Some(OrchardProtocolRevision::InsecureV1),
             Nu6_2 => Some(OrchardProtocolRevision::V2),
             Nu6_3 => Some(OrchardProtocolRevision::V3),
@@ -1137,10 +1178,12 @@ pub mod testing {
             BranchId::Blossom,
             BranchId::Heartwood,
             BranchId::Canopy,
+            BranchId::PqReady,
             BranchId::Vault,
             BranchId::Yugen,
             BranchId::SlowShadow,
             BranchId::LegacyShadow,
+            BranchId::SlowPqReady,
             BranchId::SlowVault,
             BranchId::Nu5,
             BranchId::Nu6,
@@ -1209,6 +1252,7 @@ mod tests {
                 blossom: None,
                 heartwood: None,
                 canopy: None,
+                pqready: None,
                 vault: None,
                 yugen: None,
                 nu5: None,
@@ -1238,15 +1282,20 @@ mod tests {
     }
 
     /// Upgrades that exist in every build but that no network of this build
-    /// schedules: Vault and Yugen everywhere, and in a Zcash build Ycash too.
+    /// schedules: PQREADY, Vault and Yugen everywhere, and in a Zcash build Ycash too.
     #[cfg(not(feature = "ycash"))]
     const UNSCHEDULED: &[NetworkUpgrade] = &[
         NetworkUpgrade::Ycash,
+        NetworkUpgrade::PqReady,
         NetworkUpgrade::Vault,
         NetworkUpgrade::Yugen,
     ];
     #[cfg(feature = "ycash")]
-    const UNSCHEDULED: &[NetworkUpgrade] = &[NetworkUpgrade::Vault, NetworkUpgrade::Yugen];
+    const UNSCHEDULED: &[NetworkUpgrade] = &[
+        NetworkUpgrade::PqReady,
+        NetworkUpgrade::Vault,
+        NetworkUpgrade::Yugen,
+    ];
 
     #[test]
     fn nu_ordering() {
@@ -1666,15 +1715,124 @@ mod tests {
     }
 
     /// K-1: Vault comes after Canopy and before NU5 in activation order (with
-    /// only Yugen between Vault and NU5, `yugen_is_ordered_after_vault`).
+    /// only PQREADY between Canopy and Vault, and only Yugen between Vault and
+    /// NU5, `yugen_is_ordered_after_vault`).
     #[test]
     fn vault_is_ordered_before_nu5() {
         let position = |nu| UPGRADES_IN_ORDER.iter().position(|x| *x == nu).unwrap();
         assert_eq!(
-            position(NetworkUpgrade::Vault),
+            position(NetworkUpgrade::PqReady),
             position(NetworkUpgrade::Canopy) + 1
         );
+        assert_eq!(
+            position(NetworkUpgrade::Vault),
+            position(NetworkUpgrade::PqReady) + 1
+        );
         assert!(position(NetworkUpgrade::Vault) < position(NetworkUpgrade::Nu5));
+    }
+
+    /// PQREADY: branch ID `0x50515231` ("PQR1") round-trips in every build, the
+    /// epoch is Sapling-era without Orchard, and no public network schedules it.
+    /// testnet-yb-slow's id stands for the same rules.
+    #[test]
+    fn pqready_is_sapling_era_without_orchard() {
+        assert_eq!(BranchId::try_from(0x5051_5231), Ok(BranchId::PqReady));
+        assert_eq!(u32::from(BranchId::PqReady), 0x5051_5231);
+        assert_eq!(&u32::from(BranchId::PqReady).to_be_bytes(), b"PQR1");
+        assert_eq!(NetworkUpgrade::PqReady.branch_id(), BranchId::PqReady);
+        assert_eq!(
+            BranchId::PqReady.network_upgrade(),
+            Some(NetworkUpgrade::PqReady)
+        );
+        assert_eq!(BranchId::PqReady.rules(), BranchId::PqReady);
+        assert_eq!(alloc::format!("{}", NetworkUpgrade::PqReady), "PqReady");
+        assert!(BranchId::PqReady.has_sprout());
+        assert!(BranchId::PqReady.has_sapling());
+        assert!(!BranchId::PqReady.has_orchard());
+        assert_eq!(BranchId::PqReady.orchard_protocol_revision(), None);
+        assert!(BranchId::PqReady.sprout_uses_groth_proofs());
+        for network in [Network::MainNetwork, Network::TestNetwork] {
+            assert_eq!(network.activation_height(NetworkUpgrade::PqReady), None);
+            assert_eq!(BranchId::PqReady.height_bounds(&network), None);
+        }
+
+        assert_eq!(BranchId::try_from(0xca64_035f), Ok(BranchId::SlowPqReady));
+        assert_eq!(u32::from(BranchId::SlowPqReady), 0xca64_035f);
+        assert_eq!(BranchId::SlowPqReady.rules(), BranchId::PqReady);
+        assert_eq!(
+            BranchId::SlowPqReady.network_upgrade(),
+            Some(NetworkUpgrade::PqReady)
+        );
+        assert!(!BranchId::SlowPqReady.has_orchard());
+    }
+
+    /// A local network with PQREADY below Vault (by one block and by ten) and at
+    /// Vault's height. At a shared height Vault's branch ID is the one in force
+    /// and PQREADY has no epoch of its own.
+    #[test]
+    #[cfg(feature = "local-consensus")]
+    fn local_pqready_epoch() {
+        use crate::local_consensus::LocalNetwork;
+
+        let network = |pqready: u32, vault: u32| LocalNetwork {
+            overwinter: Some(BlockHeight(1)),
+            sapling: Some(BlockHeight(1)),
+            ycash: Some(BlockHeight(1)),
+            blossom: Some(BlockHeight(1)),
+            heartwood: Some(BlockHeight(1)),
+            canopy: Some(BlockHeight(1)),
+            pqready: Some(BlockHeight(pqready)),
+            vault: Some(BlockHeight(vault)),
+            yugen: None,
+            nu5: None,
+            nu6: None,
+            nu6_1: None,
+            nu6_2: None,
+            nu6_3: None,
+            nu7: None,
+        };
+
+        for gap in [1, 10] {
+            let network = network(20, 20 + gap);
+            assert_eq!(
+                BranchId::for_height(&network, BlockHeight(19)),
+                BranchId::Canopy
+            );
+            for height in 20..20 + gap {
+                assert_eq!(
+                    BranchId::for_height(&network, BlockHeight(height)),
+                    BranchId::PqReady
+                );
+            }
+            assert_eq!(
+                BranchId::for_height(&network, BlockHeight(20 + gap)),
+                BranchId::Vault
+            );
+            assert_eq!(
+                BranchId::PqReady.height_bounds(&network),
+                Some((BlockHeight(20), Some(BlockHeight(20 + gap))))
+            );
+            assert_eq!(
+                BranchId::Vault.height_bounds(&network),
+                Some((BlockHeight(20 + gap), None))
+            );
+        }
+
+        let network = network(20, 20);
+        assert_eq!(
+            BranchId::for_height(&network, BlockHeight(19)),
+            BranchId::Canopy
+        );
+        assert_eq!(
+            BranchId::for_height(&network, BlockHeight(20)),
+            BranchId::Vault
+        );
+        assert!(network.is_nu_active(NetworkUpgrade::PqReady, BlockHeight(20)));
+        assert_eq!(BranchId::PqReady.height_bounds(&network), None);
+        assert_eq!(
+            BranchId::Vault.height_bounds(&network),
+            Some((BlockHeight(20), None))
+        );
     }
 
     /// A local network with Vault on a Canopy-era chain (the Ycash regtest
@@ -1691,6 +1849,7 @@ mod tests {
             blossom: Some(BlockHeight(1)),
             heartwood: Some(BlockHeight(1)),
             canopy: Some(BlockHeight(1)),
+            pqready: None,
             vault: Some(BlockHeight(10)),
             yugen: None,
             nu5: None,
@@ -1790,6 +1949,7 @@ mod tests {
             blossom: Some(BlockHeight(1)),
             heartwood: Some(BlockHeight(1)),
             canopy: Some(BlockHeight(1)),
+            pqready: None,
             vault: Some(BlockHeight(16)),
             yugen: Some(BlockHeight(32)),
             nu5: None,

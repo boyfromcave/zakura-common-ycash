@@ -26,6 +26,7 @@ use crate::{
 const CSV: Flags = Flags::CHECKSEQUENCEVERIFY;
 const VAULT: Flags = Flags::Vault;
 const FALCON: Flags = Flags::PqFalcon;
+const PQ: Flags = Flags::Pq;
 
 /// ycash6 `STANDARD_SCRIPT_VERIFY_FLAGS`, in this crate's flags (DERSIG is always enforced here).
 const STANDARD: Flags = Flags::P2SH
@@ -252,6 +253,10 @@ fn constants() {
     assert_eq!(Flags::CHECKSEQUENCEVERIFY.bits(), 1 << 10);
     assert_eq!(Flags::Vault.bits(), 1 << 11);
     assert_eq!(Flags::PqFalcon.bits(), 1 << 12);
+    assert_eq!(Flags::Pq.bits(), 1 << 13);
+    assert_eq!(VaultOp::OP_CHECKSETSIG.flag(), Flags::Vault);
+    assert_eq!(VaultOp::OP_CHECKSETDORMANT.flag(), Flags::Vault);
+    assert_eq!(VaultOp::OP_CHECKPQSIG.flag(), Flags::Pq);
     assert_eq!(VaultOp::OP_CHECKSETSIG.encode(), 0xc0);
     assert_eq!(VaultOp::OP_CHECKSETDORMANT.encode(), 0xc1);
     assert_eq!(VaultOp::OP_CHECKPQSIG.encode(), 0xc2);
@@ -473,7 +478,7 @@ fn opcodes_without_flag() {
     }
     // 0xba-0xbf and 0xc3.. stay bad with every new flag.
     for b in (0xba..=0xbf).chain(0xc3..=0xff) {
-        let r = eval(&S::new().op(b), CSV | VAULT | FALCON, &checker);
+        let r = eval(&S::new().op(b), CSV | VAULT | PQ | FALCON, &checker);
         assert_eq!(r.map(|_| ()), Err(Error::BadOpcode), "byte {b:#x}");
     }
     assert_eq!(*checker.set_sig_calls.borrow(), 0);
@@ -510,20 +515,77 @@ fn opcodes_without_flag() {
                 Err(script::Error::SigPushOnly)
             );
             assert_eq!(
-                verify(&bare.0, &spk_true.0, flags | VAULT, &checker),
+                verify(&bare.0, &spk_true.0, flags | VAULT | PQ, &checker),
                 Err(ierr(Error::InvalidStackOperation(None)))
             );
             assert_eq!(
                 verify(
                     &full.0,
                     &spk_true.0,
-                    flags | VAULT | Flags::SigPushOnly,
+                    flags | VAULT | PQ | Flags::SigPushOnly,
                     &checker
                 ),
                 Err(script::Error::SigPushOnly)
             );
         }
     }
+}
+
+/// The flag split: `OP_CHECKPQSIG` evaluates under the post-quantum flag alone (between PQREADY
+/// and Vault), the set opcodes under the vault flag alone, and neither flag admits the other's
+/// opcodes.
+#[test]
+fn opcodes_per_flag() {
+    let set_id = set_id_bytes(0x5a);
+    let (pk, sig) = fake_key(pq::SCHEME_SLH_DSA_SHA2_128S);
+    let kh = pq::key_hash(pq::SCHEME_SLH_DSA_SHA2_128S, &pk);
+    let checker = Mock {
+        threshold: Some(1),
+        sigs_ok: true,
+        released: true,
+        pq_any: true,
+        ..Mock::default()
+    };
+    let set_sig = S::new()
+        .d(&good_sig(1))
+        .d(&set_id)
+        .op(OP_1)
+        .op(OP_CHECKSETSIG);
+    let dormant = S::new().d(&set_id).op(OP_CHECKSETDORMANT);
+    let pq_sig = pq_operands(pq::SCHEME_SLH_DSA_SHA2_128S, &sig, &pk, &kh).op(OP_CHECKPQSIG);
+    let run = |s: &S, flags: Flags| eval(s, flags, &checker).map(|st| top(&st));
+
+    // PQREADY without Vault: the post-quantum flag (and Falcon's) only.
+    for flags in [PQ, PQ | FALCON, STANDARD | PQ | FALCON] {
+        assert_eq!(run(&pq_sig, flags), Ok(vec![1]), "{flags:?}");
+        assert_eq!(run(&set_sig, flags), Err(Error::BadOpcode), "{flags:?}");
+        assert_eq!(run(&dormant, flags), Err(Error::BadOpcode), "{flags:?}");
+        // a relative lock is still OP_NOP3
+        assert_eq!(
+            csv_eval(10, 0, flags - Flags::DiscourageUpgradableNOPs),
+            Ok(())
+        );
+    }
+    // The vault flag without the post-quantum flag admits the set opcodes only.
+    for flags in [VAULT, CSV | VAULT, CSV | VAULT | FALCON] {
+        assert!(run(&set_sig, flags).is_ok(), "{flags:?}");
+        assert!(run(&dormant, flags).is_ok(), "{flags:?}");
+        assert_eq!(run(&pq_sig, flags), Err(Error::BadOpcode), "{flags:?}");
+    }
+    // From Vault: the union.
+    let union = CSV | VAULT | PQ | FALCON;
+    assert_eq!(run(&pq_sig, union), Ok(vec![1]));
+    assert!(run(&set_sig, union).is_ok());
+    assert!(run(&dormant, union).is_ok());
+
+    // Falcon needs the post-quantum flag and its own.
+    let (fpk, fsig) = fake_key(pq::SCHEME_FN_DSA_512);
+    let fkh = pq::key_hash(pq::SCHEME_FN_DSA_512, &fpk);
+    let falcon = pq_operands(pq::SCHEME_FN_DSA_512, &fsig, &fpk, &fkh).op(OP_CHECKPQSIG);
+    assert_eq!(run(&falcon, PQ | FALCON), Ok(vec![1]));
+    assert_eq!(run(&falcon, PQ), Err(Error::PqScheme));
+    assert_eq!(run(&falcon, VAULT | FALCON), Err(Error::BadOpcode));
+    assert_eq!(run(&falcon, FALCON), Err(Error::BadOpcode));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -801,24 +863,27 @@ fn pq_good_shapes_and_flags() {
         };
         let ss = pq_script_sig(&sig, &pk);
         let spk = pqpkh(&kh, scheme);
-        let all = STANDARD | CSV | VAULT | FALCON;
+        let all = STANDARD | CSV | PQ | FALCON;
         assert_eq!(verify(&ss.0, &spk.0, all, &checker), Ok(true));
         // the policy sigops: 20 per OP_CHECKPQSIG, none in the consensus count
         assert_eq!(spk.code().pq_sig_op_count(), pq::SIGOP_COST);
         assert_eq!(spk.code().sig_op_count(false), 0);
         assert_eq!(spk.code().sig_op_count(true), 0);
         // Falcon needs its flag; SLH-DSA does not.
-        let no_falcon = verify(&ss.0, &spk.0, STANDARD | CSV | VAULT, &checker);
+        let no_falcon = verify(&ss.0, &spk.0, STANDARD | CSV | PQ, &checker);
         if scheme == pq::SCHEME_FN_DSA_512 {
             assert_eq!(no_falcon, Err(ierr(Error::PqScheme)));
         } else {
             assert_eq!(no_falcon, Ok(true));
         }
         // no vault flag: a bad opcode
-        assert_eq!(
-            verify(&ss.0, &spk.0, STANDARD | CSV | FALCON, &checker),
-            Err(ierr(Error::BadOpcode))
-        );
+        // no post-quantum flag: a bad opcode, with or without the vault flag
+        for flags in [STANDARD | CSV | FALCON, STANDARD | CSV | VAULT | FALCON] {
+            assert_eq!(
+                verify(&ss.0, &spk.0, flags, &checker),
+                Err(ierr(Error::BadOpcode))
+            );
+        }
         // a verdict of false pushes false
         let refuse = Mock::default();
         assert_eq!(verify(&ss.0, &spk.0, all, &refuse), Ok(false));
@@ -834,7 +899,7 @@ fn pq_good_shapes_and_flags() {
         // the stack after: exactly one element (CleanStack passes above), true
         let stack = eval(
             &pq_operands(scheme, &sig, &pk, &kh).op(OP_CHECKPQSIG),
-            VAULT | FALCON,
+            PQ | FALCON,
             &checker,
         )
         .expect("ok");
@@ -850,7 +915,7 @@ fn pq_scheme_errors() {
         pq_any: true,
         ..Mock::default()
     };
-    let flags = VAULT | FALCON;
+    let flags = PQ | FALCON;
     let base = pq_script_sig(&sig, &pk).d(&kh);
     // unknown schemes, a non-one-byte scheme element
     for bad in [
@@ -897,7 +962,7 @@ fn pq_canonical_chunking() {
         pq_any: true,
         ..Mock::default()
     };
-    let flags = VAULT | FALCON;
+    let flags = PQ | FALCON;
     // SLH-DSA: the signature (7857 bytes with its hash type) is 16 chunks, the key 1.
     let scheme = pq::SCHEME_SLH_DSA_SHA2_128S;
     let (pk, sig) = fake_key(scheme);
@@ -1025,13 +1090,13 @@ fn pq_hashtypes() {
         let s = pq_operands(scheme, &sig, &pk, &kh).op(OP_CHECKPQSIG);
         // without StrictEnc every hash type reaches the checker
         let before = *checker.pq_calls.borrow();
-        assert_eq!(eval(&s, VAULT, &checker).map(|st| top(&st)), Ok(vec![1]));
+        assert_eq!(eval(&s, PQ, &checker).map(|st| top(&st)), Ok(vec![1]));
         assert_eq!(*checker.pq_calls.borrow(), before + 1);
         assert_eq!(
             checker.last_pq.borrow().as_ref().map(|p| p.2),
             Some(i32::from(ht))
         );
-        let strict = eval(&s, VAULT | Flags::StrictEnc, &checker).map(|st| top(&st));
+        let strict = eval(&s, PQ | Flags::StrictEnc, &checker).map(|st| top(&st));
         if defined {
             assert_eq!(strict, Ok(vec![1]), "{ht:#x}");
         } else {
@@ -1063,10 +1128,7 @@ fn pq_one_per_evaluation() {
         amplify = amplify.n(n - 1).op(OP_PICK);
     }
     let twice = amplify.op(OP_CHECKPQSIG).op(OP_DROP).op(OP_CHECKPQSIG);
-    assert_eq!(
-        eval(&twice, VAULT, &checker).map(|_| ()),
-        Err(Error::PqCount)
-    );
+    assert_eq!(eval(&twice, PQ, &checker).map(|_| ()), Err(Error::PqCount));
     assert_eq!(*checker.pq_calls.borrow(), 1);
     // unexecuted second one is fine
     let branch = args
@@ -1076,7 +1138,7 @@ fn pq_one_per_evaluation() {
         .op(OP_IF)
         .op(OP_CHECKPQSIG)
         .op(OP_ENDIF);
-    assert!(eval(&branch, VAULT, &checker).is_ok());
+    assert!(eval(&branch, PQ, &checker).is_ok());
     // OP_CHECKSETSIG and OP_CHECKPQSIG are counted separately
     let set_id = set_id_bytes(1);
     let both = S::new()
@@ -1093,7 +1155,10 @@ fn pq_one_per_evaluation() {
         sigs_ok: true,
         ..Mock::default()
     };
-    assert_eq!(eval(&both, VAULT, &checker).map(|s| top(&s)), Ok(vec![1]));
+    assert_eq!(
+        eval(&both, VAULT | PQ, &checker).map(|s| top(&s)),
+        Ok(vec![1])
+    );
 }
 
 #[test]
@@ -1273,7 +1338,7 @@ fn vault_vector_owner_spends() {
         let scheme = u8::try_from(int(&o["owner"]["scheme"])).unwrap();
         assert_eq!(pq::key_hash(scheme, &pk).to_vec(), hx(&o["owner"]["hash"]));
     }
-    let flags = STANDARD | CSV | VAULT;
+    let flags = STANDARD | CSV | VAULT | PQ;
     let (mut falcon, mut released) = (0, 0);
     for sp in spends {
         let name = sp["name"].as_str().unwrap();
@@ -1388,7 +1453,7 @@ fn vault_vector_owner_spends() {
 #[test]
 fn vault_vector_templates() {
     let doc = json(VAULT_VECTORS);
-    let flags = STANDARD | CSV | VAULT | FALCON;
+    let flags = STANDARD | CSV | VAULT | PQ | FALCON;
     for v in doc["vaults"].as_array().unwrap() {
         let name = v["name"].as_str().unwrap();
         let code = script::Code(hx(&v["script"]));
@@ -1484,10 +1549,10 @@ fn pq_vector_spends() {
             expected_pq: Some((scheme, bare.clone(), i32::from(ht), pk.clone())),
             ..Mock::default()
         };
-        let all = STANDARD | CSV | VAULT | FALCON;
+        let all = STANDARD | CSV | PQ | FALCON;
         assert_eq!(verify(&ss, &spk, all, &checker), Ok(true));
         // Falcon is rejected without its flag; SLH-DSA is not
-        let r = verify(&ss, &spk, STANDARD | CSV | VAULT, &checker);
+        let r = verify(&ss, &spk, STANDARD | CSV | PQ, &checker);
         if scheme == pq::SCHEME_FN_DSA_512 {
             assert_eq!(r, Err(ierr(Error::PqScheme)));
         } else {

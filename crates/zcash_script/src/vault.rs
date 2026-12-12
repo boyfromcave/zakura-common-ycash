@@ -6,8 +6,8 @@
 //! - `OP_CHECKSEQUENCEVERIFY` (0xb2, `OP_NOP3`) under [`Flags::CHECKSEQUENCEVERIFY`] (bit 10),
 //!   BIP112 with height-based locks only;
 //! - `OP_CHECKSETSIG` (0xc0) and `OP_CHECKSETDORMANT` (0xc1) under [`Flags::Vault`] (bit 11);
-//! - `OP_CHECKPQSIG` (0xc2) under [`Flags::Vault`], scheme 0x02 (Falcon) only with
-//!   [`Flags::PqFalcon`] (bit 12).
+//! - `OP_CHECKPQSIG` (0xc2) under [`Flags::Pq`] (bit 13, the PQREADY upgrade), scheme 0x02
+//!   (Falcon) only with [`Flags::PqFalcon`] (bit 12).
 //!
 //! Without the flags every byte here behaves exactly as upstream: 0xb2 is `OP_NOP3` and
 //! 0xc0–0xc2 are [`Bad::Unknown`] opcodes, decoded as such in every build (so parsing, `asm` and
@@ -16,6 +16,7 @@
 //!
 //! [`Flags::CHECKSEQUENCEVERIFY`]: interpreter::Flags::CHECKSEQUENCEVERIFY
 //! [`Flags::Vault`]: interpreter::Flags::Vault
+//! [`Flags::Pq`]: interpreter::Flags::Pq
 //! [`Flags::PqFalcon`]: interpreter::Flags::PqFalcon
 
 use alloc::vec::Vec;
@@ -78,8 +79,8 @@ pub mod pq {
     }
 }
 
-/// The opcodes the vault upgrade assigns above `OP_NOP10`. They decode as [`Bad::Unknown`] and
-/// evaluate as below only under [`interpreter::Flags::Vault`].
+/// The opcodes the PQREADY and vault upgrades assign above `OP_NOP10`. They decode as
+/// [`Bad::Unknown`] and evaluate as below only under their flag, [`VaultOp::flag`].
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[allow(non_camel_case_types)]
 #[repr(u8)]
@@ -106,6 +107,15 @@ impl VaultOp {
     /// The opcode's byte.
     pub const fn encode(self) -> u8 {
         self as u8
+    }
+
+    /// The verification flag that makes the opcode evaluate: [`Flags::Vault`] for the set
+    /// opcodes, [`Flags::Pq`] for `OP_CHECKPQSIG`.
+    pub const fn flag(self) -> Flags {
+        match self {
+            Self::OP_CHECKSETSIG | Self::OP_CHECKSETDORMANT => Flags::Vault,
+            Self::OP_CHECKPQSIG => Flags::Pq,
+        }
     }
 
     /// The opcode's name, as ycash6's `GetOpName`.
@@ -190,7 +200,7 @@ pub(crate) fn eval_check_sequence_verify(
     }
 }
 
-/// Evaluates a vault opcode, which the caller has decoded under [`interpreter::Flags::Vault`].
+/// Evaluates a vault opcode, which the caller has decoded under its flag ([`VaultOp::flag`]).
 /// Mirrors [`crate::Opcode::eval`] for an operation: it counts towards the operation limit, runs
 /// only on an executing branch, and the stack-depth limit is checked after it.
 pub(crate) fn eval(
