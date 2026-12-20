@@ -3,7 +3,7 @@ name: Documentation
 on:
   pull_request:
     # zakura-common-ycash (2026-11-01): only PRs into the fork's branches (.github/README-ycash.md "Triggers").
-    branches: [upgrade/vault, "vaults/**", "kc/**"]
+    branches: [upgrade/vault, upgrade/pqready, "vaults/**", "kc/**"]
     paths:
       - "**/*.md"
       - .github/codespellrc
@@ -16,6 +16,7 @@ on:
     # zakura-common-ycash (2026-11-01): only pushes to the fork's branches; upstream's `main` dropped.
     branches:
       - upgrade/vault
+      - upgrade/pqready
       - "vaults/**"
     paths:
       - "**/*.md"

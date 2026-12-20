@@ -15,9 +15,9 @@ name: ycash-check
 # One job per check, no `needs:`: a failed one re-runs alone.
 on:
   push:
-    branches: [upgrade/vault, "vaults/**"]
+    branches: [upgrade/vault, upgrade/pqready, "vaults/**"]
   pull_request:
-    branches: [upgrade/vault, "vaults/**", "kc/**"]
+    branches: [upgrade/vault, upgrade/pqready, "vaults/**", "kc/**"]
   workflow_dispatch:
     inputs:
       tests:
