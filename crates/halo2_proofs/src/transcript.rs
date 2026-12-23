@@ -307,6 +307,145 @@ where
     }
 }
 
+/// A [`Blake2bRead`] over an in-memory proof that can serve point decodings
+/// computed ahead of time, and can record where the proof's points are.
+///
+/// Reads, validity checks, error messages, and transcript absorption are
+/// those of [`Blake2bRead`]: every byte is read and hashed in the same order.
+/// A prefetched decoding is used only for the point at exactly the offset it
+/// was decoded from, and it must equal [`group::GroupEncoding::from_bytes`] of
+/// those bytes (see [`CurveAffine::batch_decode`]). Any other point read
+/// decodes as usual, so prefetching changes how fast a proof is read, never
+/// what it reads.
+#[cfg(feature = "batch")]
+pub(crate) struct PrefetchedBlake2bRead<'a, C: CurveAffine>
+where
+    C::Scalar: FromUniformBytes<64>,
+{
+    inner: Blake2bRead<&'a [u8], C, Challenge255<C>>,
+    position: usize,
+    /// `(offset, decoding)` pairs in increasing offset order.
+    prefetched: Vec<(usize, Option<C>)>,
+    next_prefetched: usize,
+    recorded: Option<Vec<std::ops::Range<usize>>>,
+}
+
+#[cfg(feature = "batch")]
+impl<'a, C: CurveAffine> PrefetchedBlake2bRead<'a, C>
+where
+    C::Scalar: FromUniformBytes<64>,
+{
+    /// Reads `proof` using `prefetched`, `(offset, decoding)` pairs in
+    /// increasing offset order.
+    pub(crate) fn with_prefetched(proof: &'a [u8], prefetched: Vec<(usize, Option<C>)>) -> Self {
+        debug_assert!(prefetched.windows(2).all(|w| w[0].0 < w[1].0));
+        PrefetchedBlake2bRead {
+            inner: Blake2bRead::init(proof),
+            position: 0,
+            prefetched,
+            next_prefetched: 0,
+            recorded: None,
+        }
+    }
+
+    /// Reads `proof`, recording at most [`crate::MAX_CACHED_PROOF_POINT_RUNS`]
+    /// contiguous runs of point encodings. Larger layouts discard their ranges
+    /// and keep reading normally.
+    pub(crate) fn recording(proof: &'a [u8]) -> Self {
+        PrefetchedBlake2bRead {
+            inner: Blake2bRead::init(proof),
+            position: 0,
+            prefetched: Vec::new(),
+            next_prefetched: 0,
+            recorded: Some(Vec::new()),
+        }
+    }
+
+    /// The ranges of contiguous point encodings read so far, when recording
+    /// and within the layout limit.
+    pub(crate) fn into_recorded(self) -> Option<Vec<std::ops::Range<usize>>> {
+        self.recorded
+    }
+
+    /// Takes the prefetched decoding for the point at `offset`, if any.
+    fn take_prefetched(&mut self, offset: usize) -> Option<Option<C>> {
+        while let Some(&(at, decoded)) = self.prefetched.get(self.next_prefetched) {
+            if at > offset {
+                break;
+            }
+            self.next_prefetched += 1;
+            if at == offset {
+                return Some(decoded);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(feature = "batch")]
+impl<C: CurveAffine> Transcript<C, Challenge255<C>> for PrefetchedBlake2bRead<'_, C>
+where
+    C::Scalar: FromUniformBytes<64>,
+{
+    fn squeeze_challenge(&mut self) -> Challenge255<C> {
+        self.inner.squeeze_challenge()
+    }
+
+    fn common_point(&mut self, point: C) -> io::Result<()> {
+        self.inner.common_point(point)
+    }
+
+    fn common_scalar(&mut self, scalar: C::Scalar) -> io::Result<()> {
+        self.inner.common_scalar(scalar)
+    }
+}
+
+#[cfg(feature = "batch")]
+impl<C: CurveAffine> TranscriptRead<C, Challenge255<C>> for PrefetchedBlake2bRead<'_, C>
+where
+    C::Scalar: FromUniformBytes<64>,
+{
+    fn read_point(&mut self) -> io::Result<C> {
+        let offset = self.position;
+        let mut compressed = C::Repr::default();
+        self.inner.reader.read_exact(compressed.as_mut())?;
+        self.position += compressed.as_ref().len();
+        let decoded = self
+            .take_prefetched(offset)
+            .unwrap_or_else(|| Option::from(C::from_bytes(&compressed)));
+        let point: C = decoded.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Other, "invalid point encoding in proof")
+        })?;
+        if let Some(recorded) = &mut self.recorded {
+            if let Some(last) = recorded.last_mut().filter(|last| last.end == offset) {
+                last.end = self.position;
+            } else if recorded.len() == crate::MAX_CACHED_PROOF_POINT_RUNS {
+                self.recorded = None;
+            } else {
+                recorded.push(offset..self.position);
+            }
+        }
+        self.inner.common_point(point)?;
+
+        Ok(point)
+    }
+
+    fn read_scalar(&mut self) -> io::Result<C::Scalar> {
+        let mut data = <C::Scalar as PrimeField>::Repr::default();
+        self.inner.reader.read_exact(data.as_mut())?;
+        self.position += data.as_ref().len();
+        let scalar: C::Scalar = Option::from(C::Scalar::from_repr(data)).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                "invalid field element encoding in proof",
+            )
+        })?;
+        self.inner.common_scalar(scalar)?;
+
+        Ok(scalar)
+    }
+}
+
 pub(crate) fn read_n_points<C: CurveAffine, E: EncodedChallenge<C>, T: TranscriptRead<C, E>>(
     transcript: &mut T,
     n: usize,
@@ -351,5 +490,66 @@ mod scalar_repr_tests {
         let new_challenge = new.squeeze_challenge().get_scalar();
         assert_eq!(old_challenge, new_challenge);
         assert_eq!(old.finalize(), new.finalize());
+    }
+
+    #[cfg(feature = "batch")]
+    #[test]
+    fn point_run_recording_stays_bounded_without_changing_the_transcript() {
+        use group::{Curve as _, Group as _, GroupEncoding as _};
+
+        let point = vesta::Point::generator().to_affine();
+        let scalar = TestScalar::from(7);
+        let limit = crate::MAX_CACHED_PROOF_POINT_RUNS;
+        for runs in [limit, limit + 1] {
+            let mut writer = TestTranscript::init(Vec::new());
+            for _ in 0..runs {
+                writer.write_point(point).unwrap();
+                writer.write_point(point).unwrap();
+                writer.write_scalar(scalar).unwrap();
+            }
+            let proof = writer.finalize();
+            let mut plain = Blake2bRead::<_, TestCurve, Challenge255<_>>::init(&proof[..]);
+            let mut recorded = PrefetchedBlake2bRead::<TestCurve>::recording(&proof);
+            for _ in 0..runs {
+                for _ in 0..2 {
+                    assert_eq!(plain.read_point().unwrap(), recorded.read_point().unwrap());
+                }
+                assert_eq!(
+                    plain.read_scalar().unwrap(),
+                    recorded.read_scalar().unwrap()
+                );
+                assert_eq!(
+                    plain.squeeze_challenge().get_scalar(),
+                    recorded.squeeze_challenge().get_scalar(),
+                );
+            }
+            let ranges = recorded.into_recorded();
+            if runs == limit {
+                let point_bytes = point.to_bytes().as_ref().len();
+                let scalar_bytes = scalar.to_repr().as_ref().len();
+                let run_bytes = point_bytes * 2;
+                let stride = run_bytes + scalar_bytes;
+                assert_eq!(
+                    ranges.unwrap(),
+                    (0..runs)
+                        .map(|run| run * stride..run * stride + run_bytes)
+                        .collect::<Vec<_>>(),
+                );
+            } else {
+                assert!(ranges.is_none());
+            }
+        }
+
+        // A long contiguous run stays small even when its point count exceeds
+        // the limit on the number of runs.
+        let points = limit + 1;
+        let proof = point.to_bytes().as_ref().repeat(points);
+        let mut recorded = PrefetchedBlake2bRead::<TestCurve>::recording(&proof);
+        for _ in 0..points {
+            assert_eq!(recorded.read_point().unwrap(), point);
+        }
+        let ranges = recorded.into_recorded().unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], 0..proof.len());
     }
 }

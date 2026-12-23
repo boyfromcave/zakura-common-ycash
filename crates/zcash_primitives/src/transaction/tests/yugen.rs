@@ -49,7 +49,7 @@ fn name(t: &Value) -> String {
 fn yugen_group_is_unknown_without_ycash() {
     use zcash_protocol::consensus::BranchId;
 
-    use crate::transaction::Transaction;
+    use crate::transaction::{Transaction, TransactionData};
 
     let vectors = vectors();
     for t in transactions(&vectors) {
@@ -59,6 +59,7 @@ fn yugen_group_is_unknown_without_ycash() {
             "{}",
             name(t)
         );
+        assert!(TransactionData::read(&encoding[..], BranchId::Yugen).is_err());
     }
 }
 
@@ -73,7 +74,8 @@ mod ycash {
 
     use super::{bytes, name, transactions, vectors};
     use crate::transaction::{
-        Transaction, TxVersion, sighash::SignableInput, sighash_v4::v4_signature_hash,
+        Transaction, TransactionData, TxVersion, sighash::SignableInput,
+        sighash_v4::v4_signature_hash,
     };
 
     fn read(encoding: &[u8]) -> Transaction {
@@ -119,6 +121,42 @@ mod ycash {
             // freeze() of the same data gives the same txid.
             let refrozen = tx.into_data().freeze().unwrap();
             assert_eq!(display_hex(refrozen.txid().as_ref()), t["txid"]);
+        }
+    }
+
+    /// [`TransactionData::read`] reads a Yugen transaction exactly as [`Transaction::read`]
+    /// does, only without the txid: the same field, bytes, txid and signature hash, and the same
+    /// refusal of an encoding cut short anywhere.
+    #[test]
+    fn yugen_data_without_the_txid_parses_the_same_transaction() {
+        let vectors = vectors();
+        for t in transactions(&vectors) {
+            let encoding = bytes(&t["encoding"]);
+            let full = read(&encoding);
+            let mut reader = &encoding[..];
+            let data = TransactionData::read(&mut reader, BranchId::Yugen).unwrap();
+            assert!(reader.is_empty(), "{}", name(t));
+            assert_eq!(data.yugen(), full.yugen(), "{}", name(t));
+            assert_eq!(
+                v4_signature_hash(&data, &SignableInput::Shielded),
+                v4_signature_hash(full.deref(), &SignableInput::Shielded)
+            );
+
+            let frozen = data.freeze().unwrap();
+            assert_eq!(display_hex(frozen.txid().as_ref()), t["txid"]);
+            let mut written = Vec::new();
+            frozen.write(&mut written).unwrap();
+            assert_eq!(written, encoding, "{}", name(t));
+
+            let step = encoding.len() / 64 + 1;
+            for end in (0..encoding.len())
+                .step_by(step)
+                .chain([encoding.len() - 1])
+            {
+                let cut = &encoding[..end];
+                assert!(TransactionData::read(cut, BranchId::Yugen).is_err());
+                assert!(Transaction::read(cut, BranchId::Yugen).is_err());
+            }
         }
     }
 

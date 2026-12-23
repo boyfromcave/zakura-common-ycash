@@ -271,6 +271,7 @@ mod tests {
         ValueSum,
         testing::{arb_note_value_bounded, arb_trapdoor},
     };
+    use crate::constants::VALUE_COMMITMENT_VALUE_GENERATOR;
 
     /// The rule transaction parsing applied before value commitments were held as bytes: a
     /// canonical (ZIP 216) encoding of a Jubjub point that is not of small order.
@@ -431,6 +432,109 @@ mod tests {
                 .into_bvk(value_balance);
 
             assert_eq!(redjubjub::VerificationKey::from(&bsk), bvk);
+        }
+
+        #[test]
+        fn into_bvk_matches_constant_time_product(
+            value_balance in any::<i64>(),
+            value in arb_note_value_bounded(u64::MAX),
+            rcv in arb_trapdoor(),
+        ) {
+            let cv = ValueCommitment::derive(value, rcv);
+            let sum = CommitmentSum::try_sum([&cv]).expect("a derived commitment is a valid point");
+            assert_eq!(
+                <[u8; 32]>::from(sum.into_bvk(value_balance)),
+                constant_time_bvk(&cv, value_balance),
+            );
+        }
+    }
+
+    /// The constant-time `CommitmentSum::into_bvk` formula for a single commitment, as a
+    /// reference.
+    fn constant_time_bvk(cv: &ValueCommitment, value: i64) -> [u8; 32] {
+        let magnitude = jubjub::Scalar::from(value.unsigned_abs());
+        let scalar = if value.is_negative() {
+            -magnitude
+        } else {
+            magnitude
+        };
+        let point = cv
+            .try_point()
+            .expect("a derived commitment is a valid point");
+        (point - VALUE_COMMITMENT_VALUE_GENERATOR * scalar).to_bytes()
+    }
+
+    #[test]
+    fn binding_key_preserves_identity_and_torsion() {
+        for torsion in small_order_points() {
+            let mixed = jubjub::ExtendedPoint::from(VALUE_COMMITMENT_VALUE_GENERATOR) + torsion;
+            for point in [torsion, mixed] {
+                let mut sum = CommitmentSum::zero();
+                sum += &point;
+                for balance in [0, 1, -1, i64::MIN, i64::MAX] {
+                    let magnitude = jubjub::Scalar::from(balance.unsigned_abs());
+                    let scalar = if balance.is_negative() {
+                        -magnitude
+                    } else {
+                        magnitude
+                    };
+                    let bytes = (point - VALUE_COMMITMENT_VALUE_GENERATOR * scalar).to_bytes();
+                    let expected = redjubjub::VerificationKey::try_from(bytes).unwrap();
+                    let actual = sum.into_bvk(balance);
+                    assert_eq!(actual, expected);
+                    assert_eq!(<[u8; 32]>::from(actual), bytes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn derived_binding_keys_verify_in_batches_with_torsion() {
+        let mut rng = rand::rng();
+        let trapdoor = ValueCommitTrapdoor(jubjub::Scalar::from(11u64));
+        let bsk = (TrapdoorSum::zero() + &trapdoor).into_bsk();
+        let cv = ValueCommitment::derive(NoteValue::ZERO, trapdoor);
+        let msg = b"BindingKeyBatchTest";
+        let sig = bsk.sign(&mut rng, msg);
+        let mut batch = redjubjub::batch::Verifier::new();
+        let bvk = CommitmentSum::try_sum([&cv]).unwrap().into_bvk(0);
+        batch.queue(redjubjub::batch::Item::from_binding_key(bvk, sig, msg));
+
+        // With R = identity and s = 0, any small-order key satisfies the
+        // cofactored verification equation, regardless of the challenge.
+        let mut torsion_sig = [0; 64];
+        torsion_sig[..32].copy_from_slice(&jubjub::AffinePoint::identity().to_bytes());
+        for torsion in small_order_points() {
+            let mut sum = CommitmentSum::zero();
+            sum += &torsion;
+            let bvk = sum.into_bvk(0);
+            let item = redjubjub::batch::Item::from_binding_key(bvk, torsion_sig.into(), msg);
+            assert_eq!(item.clone().verify_single(), Ok(()));
+            batch.queue(item);
+        }
+        assert_eq!(batch.verify(&mut rng), Ok(()));
+
+        let mut invalid = redjubjub::batch::Verifier::new();
+        invalid.queue(redjubjub::batch::Item::from_binding_key(bvk, sig, b"wrong"));
+        assert_eq!(
+            invalid.verify(&mut rng),
+            Err(redjubjub::Error::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn into_bvk_matches_constant_time_product_at_range_edges() {
+        let cv = ValueCommitment::derive(
+            NoteValue::from_raw(7),
+            ValueCommitTrapdoor(jubjub::Scalar::from(11u64)),
+        );
+        let sum = CommitmentSum::try_sum([&cv]).expect("a derived commitment is a valid point");
+        for value in [0, 1, -1, 2, -2, i64::MAX, i64::MIN, i64::MIN + 1] {
+            assert_eq!(
+                <[u8; 32]>::from(sum.into_bvk(value)),
+                constant_time_bvk(&cv, value),
+                "value {value}",
+            );
         }
     }
 }

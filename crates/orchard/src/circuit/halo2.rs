@@ -6,14 +6,13 @@ use core::ops::Deref;
 #[cfg(feature = "multicore")]
 use std::sync::{Mutex, mpsc};
 
-use crate::backend::group::{Curve, GroupEncoding};
+use crate::backend::group::Curve;
 #[cfg(feature = "prover")]
 use crate::backend::halo2_proofs::transcript::Blake2bWrite;
 use crate::backend::halo2_proofs::{
     circuit::{AssignedCell, Layouter, Value, floor_planner},
     plonk::{
-        self, Advice, BatchVerifier, Column, Constraints, Expression, Fixed,
-        Instance as InstanceColumn, Selector,
+        self, Advice, Column, Constraints, Expression, Fixed, Instance as InstanceColumn, Selector,
     },
     poly::{Rotation, commitment::Params},
 };
@@ -1322,7 +1321,7 @@ impl VerifyingKey {
             >,
     {
         self.check_instance_compatibility(instances)?;
-        let instances: Vec<_> = instances.iter().map(Instance::to_halo2_instance).collect();
+        let instances = Instance::to_halo2_instances(instances);
         let columns: Vec<_> = instances
             .iter()
             .map(|instance| instance.each_ref().map(|column| column.as_slice()))
@@ -1483,35 +1482,82 @@ impl ProvingKey {
 
 use super::ExtractedNoteCommitment;
 use super::Instance;
+pub(crate) type Halo2Instance = [[vesta::Scalar; INSTANCE_ROWS]; INSTANCE_COLUMNS];
+
 impl Instance {
-    fn to_halo2_instance(&self) -> [[vesta::Scalar; INSTANCE_ROWS]; INSTANCE_COLUMNS] {
-        let mut instance = [vesta::Scalar::zero(); INSTANCE_ROWS];
+    #[cfg(test)]
+    fn to_halo2_instance(&self) -> Halo2Instance {
+        let [instance] = Self::to_halo2_instances(core::slice::from_ref(self))
+            .try_into()
+            .expect("one instance in, one instance out");
+        instance
+    }
 
-        instance[ANCHOR] = self.anchor.inner();
-        instance[CV_NET_X] = self.cv_net.x();
-        instance[CV_NET_Y] = self.cv_net.y();
-        instance[NF_OLD] = self.nf_old.inner();
+    /// Encodes each instance as circuit public inputs.
+    ///
+    /// The `cv_net` and `rk` points are already held in projective form, so this
+    /// normalizes all of them with one shared inversion instead of decoding `rk` from
+    /// its bytes (a square root) and inverting each coordinate separately.
+    fn to_halo2_instances(instances: &[Self]) -> Vec<Halo2Instance> {
+        // All `cv_net` points, then all `rk` points.
+        let points: Vec<pallas::Point> = instances
+            .iter()
+            .map(|instance| instance.cv_net.point())
+            .chain(instances.iter().map(|instance| instance.rk.point()))
+            .collect();
+        let mut affine = alloc::vec![pallas::Affine::default(); points.len()];
+        pallas::Point::batch_normalize(&points, &mut affine);
+        let (cv_nets, rks) = affine.split_at(instances.len());
+        Self::to_halo2_instances_with_affine(instances, cv_nets, rks)
+    }
 
-        let rk = pallas::Point::from_bytes(&self.rk.clone().into())
-            .expect("the cached byte encoding of a VerificationKey<_> is canonical")
-            .to_affine()
-            .coordinates()
-            .expect("rk is non-identity by construction");
+    /// Encodes each instance as circuit public inputs, given each instance's `cv_net`
+    /// and `rk` already normalized to affine form (`cv_nets[i]` and `rks[i]` belong to
+    /// `instances[i]`). Batch validation normalizes the points of every bundle together.
+    pub(crate) fn to_halo2_instances_with_affine(
+        instances: &[Self],
+        cv_nets: &[pallas::Affine],
+        rks: &[pallas::Affine],
+    ) -> Vec<Halo2Instance> {
+        debug_assert_eq!(cv_nets.len(), instances.len());
+        debug_assert_eq!(rks.len(), instances.len());
+        instances
+            .iter()
+            .zip(cv_nets.iter().zip(rks))
+            .map(|(i, (cv_net, rk))| {
+                let mut instance = [vesta::Scalar::zero(); INSTANCE_ROWS];
 
-        instance[RK_X] = *rk.x();
-        instance[RK_Y] = *rk.y();
-        instance[CMX] = self.cmx.inner();
-        instance[ENABLE_SPEND] = vesta::Scalar::from(u64::from(self.enable_spend));
-        instance[ENABLE_OUTPUT] = vesta::Scalar::from(u64::from(self.enable_output));
-        // Instance columns are zero-padded over the evaluation domain, so for statements
-        // where this flag is false, this encoding is commitment-identical to the historical
-        // nine-row encoding. Pre-NU 6.3 circuits leave this row unconstrained, which is why
-        // restricted statements must never reach those keys (see `Proof::create` and
-        // `Proof::verify`).
-        instance[DISABLE_CROSS_ADDRESS] =
-            vesta::Scalar::from(u64::from(self.cross_address_disabled));
+                instance[ANCHOR] = i.anchor.inner();
+                // An identity cv_net is encoded as (0, 0).
+                let (cv_net_x, cv_net_y) = cv_net
+                    .coordinates()
+                    .into_option()
+                    .map_or((pallas::Base::zero(), pallas::Base::zero()), |c| {
+                        (*c.x(), *c.y())
+                    });
+                instance[CV_NET_X] = cv_net_x;
+                instance[CV_NET_Y] = cv_net_y;
+                instance[NF_OLD] = i.nf_old.inner();
 
-        [instance]
+                let rk = rk
+                    .coordinates()
+                    .expect("rk is non-identity by construction");
+                instance[RK_X] = *rk.x();
+                instance[RK_Y] = *rk.y();
+                instance[CMX] = i.cmx.inner();
+                instance[ENABLE_SPEND] = vesta::Scalar::from(u64::from(i.enable_spend));
+                instance[ENABLE_OUTPUT] = vesta::Scalar::from(u64::from(i.enable_output));
+                // Instance columns are zero-padded over the evaluation domain, so for
+                // statements where this flag is false, this encoding is commitment-identical
+                // to the historical nine-row encoding. Pre-NU 6.3 circuits leave this row
+                // unconstrained, which is why restricted statements must never reach those
+                // keys (see `Proof::create` and `Proof::verify`).
+                instance[DISABLE_CROSS_ADDRESS] =
+                    vesta::Scalar::from(u64::from(i.cross_address_disabled));
+
+                [instance]
+            })
+            .collect()
     }
 }
 
@@ -1552,7 +1598,7 @@ impl Proof {
             return Err(plonk::Error::InvalidInstances);
         }
 
-        let instances: Vec<_> = instances.iter().map(|i| i.to_halo2_instance()).collect();
+        let instances = Instance::to_halo2_instances(instances);
         let instances: Vec<Vec<_>> = instances
             .iter()
             .map(|i| i.iter().map(|c| &c[..]).collect())
@@ -1619,7 +1665,7 @@ impl Proof {
     fn verify_halo2(&self, vk: &VerifyingKey, instances: &[Instance]) -> Result<(), plonk::Error> {
         vk.check_instance_compatibility(instances)?;
 
-        let instances: Vec<_> = instances.iter().map(|i| i.to_halo2_instance()).collect();
+        let instances = Instance::to_halo2_instances(instances);
         let instances: Vec<Vec<_>> = instances
             .iter()
             .map(|i| i.iter().map(|c| &c[..]).collect())
@@ -1644,22 +1690,29 @@ impl Proof {
     ///
     /// [`BatchValidator`]: crate::bundle::BatchValidator
     /// [`add_bundle`]: crate::bundle::BatchValidator::add_bundle
+    #[cfg(test)]
     pub(crate) fn add_to_batch(
         &self,
-        batch: &mut BatchVerifier<vesta::Affine>,
+        batch: &mut plonk::BatchVerifier<vesta::Affine>,
         instances: Vec<Instance>,
     ) {
-        let instances = instances
-            .iter()
-            .map(|i| {
-                i.to_halo2_instance()
-                    .into_iter()
-                    .map(|c| c.into_iter().collect())
-                    .collect()
-            })
-            .collect();
+        let (instances, proof) = self
+            .clone()
+            .into_batch_input(Instance::to_halo2_instances(&instances));
+        batch.add_proof(instances, proof);
+    }
 
-        batch.add_proof(instances, self.0.clone());
+    /// Splits this proof into the instance columns and proof bytes that
+    /// [`BatchVerifier::add_proof`] takes, given its encoded instances.
+    pub(crate) fn into_batch_input(
+        self,
+        instances: Vec<Halo2Instance>,
+    ) -> (Vec<Vec<Vec<vesta::Scalar>>>, Vec<u8>) {
+        let instances = instances
+            .into_iter()
+            .map(|i| i.into_iter().map(|c| c.into_iter().collect()).collect())
+            .collect();
+        (instances, self.0)
     }
 }
 
@@ -1912,6 +1965,64 @@ mod tests {
         let proof = Proof::new(proof_bytes);
 
         Ok((instance, proof))
+    }
+
+    /// The encoding from before batch normalization: decode `rk` from its bytes and
+    /// normalize each point on its own.
+    fn reference_halo2_instance(instance: &Instance) -> super::Halo2Instance {
+        use crate::backend::group::{Curve, GroupEncoding};
+        use crate::backend::pasta_curves::arithmetic::CurveAffine;
+
+        let rk = pallas::Point::from_bytes(&(&instance.rk).into())
+            .unwrap()
+            .to_affine()
+            .coordinates()
+            .unwrap();
+        let mut column = [vesta::Scalar::zero(); super::INSTANCE_ROWS];
+        column[super::ANCHOR] = instance.anchor.inner();
+        column[super::CV_NET_X] = instance.cv_net.x();
+        column[super::CV_NET_Y] = instance.cv_net.y();
+        column[super::NF_OLD] = instance.nf_old.inner();
+        column[super::RK_X] = *rk.x();
+        column[super::RK_Y] = *rk.y();
+        column[super::CMX] = instance.cmx.inner();
+        column[super::ENABLE_SPEND] = vesta::Scalar::from(u64::from(instance.enable_spend));
+        column[super::ENABLE_OUTPUT] = vesta::Scalar::from(u64::from(instance.enable_output));
+        column[super::DISABLE_CROSS_ADDRESS] =
+            vesta::Scalar::from(u64::from(instance.cross_address_disabled));
+        [column]
+    }
+
+    #[test]
+    fn batched_halo2_instances_match_reference_encoding() {
+        use crate::value::ValueSum;
+
+        let mut rng = OsRng;
+        // 20 instances normalize 40 points, past the 32-point threshold where
+        // `batch_normalize` switches to its two-lane variant.
+        let mut instances: Vec<Instance> = (0..20)
+            .map(|_| generate_circuit_instance(&mut rng, OrchardCircuitVersion::PostNu6_3).1)
+            .collect();
+        // A balanced action with a zero trapdoor commits to the identity. Place it
+        // first (the first point seeds the running product), in the middle, and last.
+        let identity = ValueCommitment::derive(ValueSum::zero(), ValueCommitTrapdoor::zero());
+        assert_eq!(identity.to_bytes(), [0; 32]);
+        for i in [0, 7, 19] {
+            instances[i].cv_net = identity.clone();
+        }
+        // A key decoded from bytes, as on the verifier path.
+        instances[2].rk = <[u8; 32]>::from(&instances[2].rk).try_into().unwrap();
+        instances[3].cross_address_disabled = true;
+        instances[4].enable_spend = false;
+
+        assert!(Instance::to_halo2_instances(&[]).is_empty());
+        for len in 0..=instances.len() {
+            let expected: Vec<_> = instances[..len]
+                .iter()
+                .map(reference_halo2_instance)
+                .collect();
+            assert_eq!(Instance::to_halo2_instances(&instances[..len]), expected);
+        }
     }
 
     #[test]
@@ -2248,7 +2359,7 @@ mod tests {
                 proof.verify(vk, core::slice::from_ref(&instance)).is_ok(),
                 proving_version == verifying_version
             );
-            let mut batch = super::BatchVerifier::new();
+            let mut batch = super::plonk::BatchVerifier::new();
             proof.add_to_batch(&mut batch, vec![instance.clone()]);
             assert_eq!(
                 batch.finalize(&vk.params, &vk.vk),

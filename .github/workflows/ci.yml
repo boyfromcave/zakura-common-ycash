@@ -210,7 +210,7 @@ jobs:
               crates/zcash_address/*|crates/zcash_keys/*|crates/zcash_primitives/*|crates/zcash_protocol/*|crates/zcash_proofs/*|crates/zcash_script/*|crates/zcash_transparent/*|crates/zip321/*)
                 librustzcash=true
                 ;;
-              Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|.github/scripts/check_rust_group.sh|.github/scripts/workspace_packages.py|.github/workflows/ci.yml|.github/workflows/maintenance.yml)
+              Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|.github/scripts/check_rust_group.sh|.github/scripts/workspace_packages.py|.github/actions/rust-cache/*|.github/workflows/ci.yml|.github/workflows/maintenance.yml)
                 shared=true
                 ;;
             esac
@@ -323,6 +323,10 @@ jobs:
         with:
           components: clippy
       - uses: dtolnay/rust-toolchain@ca36e3307eb02aaffd8a9268ae90e586fd4f461e # zizmor: ignore[impostor-commit,ref-version-mismatch] -- pinned 1.97.0; action uses orphan commits
+      - name: Restore Rust build caches
+        uses: ./.github/actions/rust-cache
+        with:
+          key: checks-${{ matrix.group }}
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
       # One package per invocation: a grouped invocation lets Cargo unify
@@ -459,6 +463,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # zizmor: ignore[impostor-commit,ref-version-mismatch] -- pinned 1.100.0 (zakura-common-ycash 2026-11-15: was stable; .github/README-ycash.md "The Rust toolchain"); action uses orphan commits
+      - name: Restore Rust build caches
+        uses: ./.github/actions/rust-cache
+        with:
+          key: halo2-${{ matrix.features }}
       - name: Run tests
         shell: bash
         env:
@@ -651,6 +659,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # zizmor: ignore[impostor-commit,ref-version-mismatch] -- pinned 1.100.0 (zakura-common-ycash 2026-11-15: was stable; .github/README-ycash.md "The Rust toolchain"); action uses orphan commits
+      - name: Restore Rust build caches
+        uses: ./.github/actions/rust-cache
+        with:
+          key: orchard
       - name: Run tests
         run: cargo +1.100.0 test -p zakura-orchard --verbose
       - name: Test composition witness encodings
@@ -663,6 +675,18 @@ jobs:
         run: >-
           cargo +1.100.0 test -p zakura-orchard --locked
           --no-default-features --features backend-halo2 --features circuit,multicore,wallet
+      - name: Test the forced x86-64 backend, as Zakura builds it
+        # Zakura's Orchard features (`backend-halo2`, `circuit`, `multicore`)
+        # with `x86_64-asm`; see the `pasta-test` step of that name.
+        run: |
+          if grep -qw adx /proc/cpuinfo && grep -qw bmi2 /proc/cpuinfo && grep -qw avx2 /proc/cpuinfo; then
+            cargo +1.100.0 test -p zakura-orchard --locked --release \
+              --features x86_64-asm
+          else
+            echo "::warning::Runner lacks ADX, BMI2 or AVX2; compiled the forced x86-64 backend without testing it."
+            cargo +1.100.0 test -p zakura-orchard --locked --release \
+              --features x86_64-asm --no-run
+          fi
       - name: Verify working directory is clean
         run: git diff --exit-code
 
@@ -837,6 +861,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # zizmor: ignore[impostor-commit,ref-version-mismatch] -- pinned 1.100.0 (zakura-common-ycash 2026-11-15: was stable; .github/README-ycash.md "The Rust toolchain"); action uses orphan commits
+      - name: Restore Rust build caches
+        uses: ./.github/actions/rust-cache
+        with:
+          key: halo2-multicore
       - name: Run the multiexp tests with multicore
         # `halo2-test` runs with `--no-default-features`, which drops
         # `multicore`, so the parallel Pasta GLV multiscalar path
@@ -857,6 +885,18 @@ jobs:
           --no-default-features
           --features batch,dev-graph,gadget-traces,multicore
           -- prepared_
+      - name: Test the forced x86-64 backend, as Zakura builds it
+        # Instance commitments in batch verification run on Pasta's AVX2
+        # code under `x86_64-asm`; see the `pasta-test` step of that name.
+        run: |
+          if grep -qw adx /proc/cpuinfo && grep -qw bmi2 /proc/cpuinfo && grep -qw avx2 /proc/cpuinfo; then
+            cargo +1.100.0 test --verbose --release -p zakura-halo2-proofs \
+              --features x86_64-asm --lib
+          else
+            echo "::warning::Runner lacks ADX, BMI2 or AVX2; compiled the forced x86-64 backend without testing it."
+            cargo +1.100.0 test --verbose --release -p zakura-halo2-proofs \
+              --features x86_64-asm --lib --no-run
+          fi
 
   sinsemilla-weighted-test:
     name: sinsemilla / Test weighted Merkle evaluator on Linux
@@ -967,17 +1007,40 @@ jobs:
       - name: Test explicit x86-64 target features
         if: matrix.features == '--features=multicore'
         env:
-          RUSTFLAGS: -C target-feature=+adx,+bmi2
+          RUSTFLAGS: -C target-feature=+adx,+bmi2,+avx2
         run: |
-          if grep -qw adx /proc/cpuinfo && grep -qw bmi2 /proc/cpuinfo; then
+          if grep -qw adx /proc/cpuinfo && grep -qw bmi2 /proc/cpuinfo && grep -qw avx2 /proc/cpuinfo; then
             cargo +1.100.0 test -p zakura-pasta-curves \
               --verbose --release --features=multicore \
               --target x86_64-unknown-linux-gnu
           else
-            echo "Runner lacks ADX/BMI2; compile assembly tests without running."
+            echo "Runner lacks ADX/BMI2/AVX2; compile assembly tests without running."
             cargo +1.100.0 test -p zakura-pasta-curves \
               --verbose --release --features=multicore --no-run \
               --target x86_64-unknown-linux-gnu
+          fi
+          # Release builds turn off overflow checks, including in `const`
+          # evaluation of the AVX2 constants; build once in debug as well.
+          cargo +1.100.0 test -p zakura-pasta-curves \
+            --verbose --features=multicore --no-run \
+            --target x86_64-unknown-linux-gnu
+      - name: Test the forced x86-64 backend, as Zakura builds it
+        if: matrix.features == '--features=multicore'
+        # Zakura enables `x86_64-asm` without CPU-specific compiler flags, so
+        # the AVX2 code is compiled with per-function target features. That
+        # codegen differs from the global `+avx2` build above, and
+        # `--all-features` also enables `portable`, which disables the forced
+        # backend. Test it in debug as well, where overflow checks are on.
+        run: |
+          if grep -qw adx /proc/cpuinfo && grep -qw bmi2 /proc/cpuinfo && grep -qw avx2 /proc/cpuinfo; then
+            cargo +1.100.0 test -p zakura-pasta-curves --verbose --release \
+              --features=multicore,x86_64-asm
+            cargo +1.100.0 test -p zakura-pasta-curves --verbose \
+              --features=multicore,x86_64-asm
+          else
+            echo "::warning::Runner lacks ADX, BMI2 or AVX2; compiled the forced x86-64 backend without testing it."
+            cargo +1.100.0 test -p zakura-pasta-curves --verbose --release \
+              --features=multicore,x86_64-asm --no-run
           fi
       - name: Verify working directory is clean
         run: git diff --exit-code
@@ -1014,7 +1077,9 @@ jobs:
       # This is the only CI runner that executes the aarch64-asm backend; the
       # AArch64 Linux and bare-metal jobs only build, and the Linux test jobs
       # run the portable path. Run the whole suite so every assembly-backed
-      # path, including deferred accumulation, meets its portable oracles.
+      # path, including deferred accumulation and the interleaved square-root
+      # lanes behind `batch_from_bytes` (tests/batch_decompress.rs), meets its
+      # portable oracles.
       - name: Test Apple AArch64 assembly
         if: runner.os == 'macOS' && runner.arch == 'ARM64'
         run: >-
@@ -1666,6 +1731,10 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           cache: false
+      - name: Restore Rust build caches
+        uses: ./.github/actions/rust-cache
+        with:
+          key: sensei-features-${{ matrix.features }}
       - name: Check feature configuration
         env:
           FEATURES: ${{ matrix.features }}
@@ -1734,6 +1803,10 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           cache: false
+      - name: Restore Rust build caches
+        uses: ./.github/actions/rust-cache
+        with:
+          key: udon-features
       - name: Clippy without optional features
         run: cargo clippy -p zakura-udon --all-targets --no-default-features --locked -- -D warnings
       - name: Clippy with traits but without Poseidon
@@ -2110,11 +2183,17 @@ jobs:
             udon-portability
 
   orchard-backends:
-    name: Orchard / Capabilities and proof compatibility
+    # These parts are independent, so they run in parallel. Together they run
+    # the same commands the single serial job used to run.
+    name: Orchard / Capabilities and proof compatibility (${{ matrix.part }})
     needs: changes
     if: needs.changes.outputs.orchard == 'true' || needs.changes.outputs.reddsa == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [feature-checks, proof-interop, backend-tests]
     env:
       PROPTEST_CASES: "16"
       RAYON_NUM_THREADS: "2"
@@ -2123,10 +2202,22 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # zizmor: ignore[impostor-commit,ref-version-mismatch] -- pinned 1.100.0 (zakura-common-ycash 2026-11-15: was stable; .github/README-ycash.md "The Rust toolchain"); action uses orphan commits
+      - name: Restore Rust build caches
+        uses: ./.github/actions/rust-cache
+        with:
+          key: orchard-backends-${{ matrix.part }}
       - run: cargo fetch --locked
-      - run: python3 .github/scripts/test_supported_features.py
-      - run: python3 .github/scripts/check_native_backend.py
-      - run: python3 .github/scripts/check_orchard_backends.py
-      - run: cargo test --release --locked -p zakura-orchard --features test-dependencies
-      - run: cargo test --release --locked -p zakura-orchard --no-default-features --features backend-sensei,circuit,multicore,zip32-addresses,test-dependencies,weighted-merkle
-      - run: cargo test --release --locked -p zakura-reddsa -p zakura-reddsa-frost --no-default-features --features pallas-sensei,std
+      - if: matrix.part == 'feature-checks'
+        run: python3 .github/scripts/test_supported_features.py
+      - if: matrix.part == 'feature-checks'
+        run: python3 .github/scripts/check_native_backend.py
+      - if: matrix.part == 'feature-checks'
+        run: python3 .github/scripts/check_orchard_backends.py --checks-only
+      - if: matrix.part == 'proof-interop'
+        run: python3 .github/scripts/check_orchard_backends.py --interop-only
+      - if: matrix.part == 'backend-tests'
+        run: cargo test --release --locked -p zakura-orchard --features test-dependencies
+      - if: matrix.part == 'backend-tests'
+        run: cargo test --release --locked -p zakura-orchard --no-default-features --features backend-sensei,circuit,multicore,zip32-addresses,test-dependencies,weighted-merkle
+      - if: matrix.part == 'backend-tests'
+        run: cargo test --release --locked -p zakura-reddsa -p zakura-reddsa-frost --no-default-features --features pallas-sensei,std
