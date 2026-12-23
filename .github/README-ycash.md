@@ -75,9 +75,9 @@ queue are commented out in the kept workflows, each with a `zakura-common-ycash 
 comment, and `semgrep.yml` no longer runs on pushes to every branch. A push to an agent branch
 or an inherited upstream branch, or a branch deletion, starts nothing. `ci.yml` has no
 `workflow_dispatch`, because its path filter supports only pull request and push events;
-`ycash-check.yml` is the dispatchable check. Scheduled runs (the nightly `supply-chain.yml`,
-`semgrep.yml` and `secops.yml`, and the weekly `codeql.yml`) run from the default branch,
-`upgrade/pqready`.
+`ycash-check.yml` is the dispatchable check. Scheduled runs (the weekly `supply-chain.yml` and
+`secops.yml`, and the monthly `codeql.yml`) run from the default branch, `upgrade/pqready`, the only
+branch the workflows name since 2026-12-23 (compute).
 
 ### Rust build caches
 

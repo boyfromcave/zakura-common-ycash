@@ -3,7 +3,7 @@ name: Supply chain
 on:
   pull_request:
     # zakura-common-ycash (2026-11-01): only PRs into the fork's branches (.github/README-ycash.md "Triggers").
-    branches: [upgrade/vault, upgrade/pqready, "vaults/**", "kc/**"]
+    branches: [upgrade/pqready]
     paths:
       - "**/*.rs"
       - "**/Cargo.toml"
@@ -16,9 +16,7 @@ on:
   push:
     # zakura-common-ycash (2026-11-01): only pushes to the fork's branches; upstream's `main` dropped.
     branches:
-      - upgrade/vault
       - upgrade/pqready
-      - "vaults/**"
     paths:
       - "**/*.rs"
       - "**/Cargo.toml"
@@ -32,7 +30,9 @@ on:
   # branches (.github/README-ycash.md "Triggers").
   # merge_group:
   schedule:
-    - cron: "0 8 * * *"
+    # Weekly (2026-12-23, compute; upstream: daily): newly published advisories. A pull request that
+    # changes a dependency runs it.
+    - cron: "0 8 * * 6"
   workflow_dispatch:
 
 permissions:
