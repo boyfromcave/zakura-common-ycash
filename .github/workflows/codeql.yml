@@ -13,17 +13,22 @@ name: codeql
 #   so this runs in minutes; the build-backed coverage is ci.yml (feature off and `ycash`).
 #   Query suite: security-extended.
 #
-#   every pull_request, push to upgrade/vault and vaults/kogany-compat, weekly Monday 04:41 UTC on
+#   every pull_request, push to upgrade/pqready, monthly (day 7, 04:29 UTC) on
 #   the default branch. Results go to GitHub code scanning (category codeql/<language>) only: no PR,
 #   no issue. This job never fails on an alert; code scanning's own PR check shows alerts a PR
 #   introduces.
 on:
+  # Compute (2026-12-23): pull requests and merges that change more than text; once a month for new queries.
+  # The push run stays: GitHub compares a pull request with the analysis of its base branch and shows
+  # "Analysis not found" without one, so the live line needs a current analysis.
   push:
-    branches: ['upgrade/vault', 'upgrade/pqready', 'vaults/**']
+    branches: [upgrade/pqready]
+    paths-ignore: ['**/*.md']
   pull_request:
-    branches: ['upgrade/vault', 'upgrade/pqready', 'vaults/**', 'kc/**']
+    branches: [upgrade/pqready]
+    paths-ignore: ['**/*.md']
   schedule:
-    - cron: '41 4 * * 1'
+    - cron: '29 4 7 * *'
   workflow_dispatch:
 
 permissions: {}

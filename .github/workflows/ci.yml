@@ -12,14 +12,12 @@ on:
   # needs a fresh required test success check.
   pull_request:
     # zakura-common-ycash (2026-11-01): only PRs into the fork's branches (.github/README-ycash.md "Triggers").
-    branches: [upgrade/vault, upgrade/pqready, "vaults/**", "kc/**"]
+    branches: [upgrade/pqready]
     types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     # zakura-common-ycash (2026-11-01): only pushes to the fork's branches; upstream's `main` dropped.
     branches:
-      - upgrade/vault
       - upgrade/pqready
-      - "vaults/**"
   # zakura-common-ycash (2026-11-01): no merge queue on the fork, and nothing runs outside its
   # branches (.github/README-ycash.md "Triggers").
   # merge_group:
