@@ -27,6 +27,7 @@ const CSV: Flags = Flags::CHECKSEQUENCEVERIFY;
 const VAULT: Flags = Flags::Vault;
 const FALCON: Flags = Flags::PqFalcon;
 const PQ: Flags = Flags::Pq;
+const BONSAI: Flags = Flags::PqBonsai;
 
 /// ycash6 `STANDARD_SCRIPT_VERIFY_FLAGS`, in this crate's flags (DERSIG is always enforced here).
 const STANDARD: Flags = Flags::P2SH
@@ -83,6 +84,7 @@ const OP_CSV: u8 = 0xb2;
 const OP_CHECKSETSIG: u8 = 0xc0;
 const OP_CHECKSETDORMANT: u8 = 0xc1;
 const OP_CHECKPQSIG: u8 = 0xc2;
+const OP_CHECKPQMULTISIG: u8 = 0xc3;
 
 /// Evaluates one script on an empty stack; the interpreter error, if any.
 fn eval(s: &S, flags: Flags, checker: &dyn SignatureChecker) -> Result<Stack<Vec<u8>>, Error> {
@@ -254,14 +256,17 @@ fn constants() {
     assert_eq!(Flags::Vault.bits(), 1 << 11);
     assert_eq!(Flags::PqFalcon.bits(), 1 << 12);
     assert_eq!(Flags::Pq.bits(), 1 << 13);
+    assert_eq!(Flags::PqBonsai.bits(), 1 << 14);
     assert_eq!(VaultOp::OP_CHECKSETSIG.flag(), Flags::Vault);
     assert_eq!(VaultOp::OP_CHECKSETDORMANT.flag(), Flags::Vault);
     assert_eq!(VaultOp::OP_CHECKPQSIG.flag(), Flags::Pq);
+    assert_eq!(VaultOp::OP_CHECKPQMULTISIG.flag(), Flags::Pq);
     assert_eq!(VaultOp::OP_CHECKSETSIG.encode(), 0xc0);
     assert_eq!(VaultOp::OP_CHECKSETDORMANT.encode(), 0xc1);
     assert_eq!(VaultOp::OP_CHECKPQSIG.encode(), 0xc2);
+    assert_eq!(VaultOp::OP_CHECKPQMULTISIG.encode(), 0xc3);
     for b in 0..=u8::MAX {
-        let expect = matches!(b, 0xc0..=0xc2);
+        let expect = matches!(b, 0xc0..=0xc3);
         assert_eq!(VaultOp::decode(b).is_some(), expect, "byte {b:#x}");
         if let Some(op) = VaultOp::decode(b) {
             assert_eq!(op.encode(), b);
@@ -276,12 +281,20 @@ fn constants() {
         assert!(VaultOp::decode(b).is_none());
     }
     assert_eq!(VaultOp::OP_CHECKPQSIG.name(), "OP_CHECKPQSIG");
+    assert_eq!(VaultOp::OP_CHECKPQMULTISIG.name(), "OP_CHECKPQMULTISIG");
     assert_eq!(pq::pub_key_size(1), 32);
     assert_eq!(pq::sig_size(1), 7856);
     assert_eq!(pq::pub_key_size(2), 897);
     assert_eq!(pq::sig_size(2), 666);
-    assert_eq!(pq::pub_key_size(3), 0);
-    assert!(!pq::is_known_scheme(0) && !pq::is_known_scheme(3));
+    assert_eq!(pq::pub_key_size(3), 40);
+    assert_eq!(pq::sig_size(3), 7812);
+    assert_eq!(pq::pub_key_size(4), 0);
+    assert_eq!(pq::sig_size(4), 0);
+    for scheme in 0..=u8::MAX {
+        // Vault owners stay at {1, 2}; plain coins also take Bonsai.
+        assert_eq!(pq::is_known_scheme(scheme), matches!(scheme, 1 | 2));
+        assert_eq!(pq::is_plain_scheme(scheme), matches!(scheme, 1..=3));
+    }
     let mut h = Sha256::new();
     h.update([2u8, 0xaa, 0xbb]);
     assert_eq!(
@@ -905,6 +918,98 @@ fn pq_good_shapes_and_flags() {
         .expect("ok");
         assert_eq!((stack.len(), top(&stack)), (1, vec![1]));
     }
+}
+
+/// Scheme 3 evaluates only with both `Pq` and `PqBonsai`, and the flag admits nothing else.
+#[test]
+fn pq_bonsai_flag() {
+    let scheme = pq::SCHEME_BONSAI;
+    let (pk, sig) = fake_key(scheme);
+    let kh = pq::key_hash(scheme, &pk);
+    let checker = Mock {
+        expected_pq: Some((scheme, sig[..7812].to_vec(), 1, pk.clone())),
+        ..Mock::default()
+    };
+    let ss = pq_script_sig(&sig, &pk);
+    let spk = pqpkh(&kh, scheme);
+    let run = |flags| verify(&ss.0, &spk.0, flags, &checker);
+    assert_eq!(run(STANDARD | PQ | BONSAI), Ok(true));
+    assert_eq!(run(CSV | VAULT | PQ | FALCON | BONSAI), Ok(true));
+    assert_eq!(*checker.pq_calls.borrow(), 2);
+    for flags in [PQ, PQ | FALCON, STANDARD | CSV | VAULT | PQ | FALCON] {
+        assert_eq!(run(flags), Err(ierr(Error::PqScheme)), "{flags:?}");
+    }
+    for flags in [BONSAI, STANDARD | CSV | VAULT | FALCON | BONSAI] {
+        assert_eq!(run(flags), Err(ierr(Error::BadOpcode)), "{flags:?}");
+    }
+    assert_eq!(*checker.pq_calls.borrow(), 2);
+    assert_eq!(
+        verify(&ss.0, &spk.0, PQ | BONSAI, &Mock::default()),
+        Ok(false)
+    );
+
+    // a key or signature one byte short or long
+    let mut long_pk = pk.clone();
+    long_pk.push(0);
+    let mut long_sig = sig.clone();
+    long_sig.push(1);
+    for (s, k) in [
+        (&sig[..], &pk[..39]),
+        (&sig[..], &long_pk[..]),
+        (&sig[1..], &pk[..]),
+        (&long_sig[..], &pk[..]),
+    ] {
+        assert_eq!(
+            verify(&pq_script_sig(s, k).0, &spk.0, PQ | BONSAI, &checker),
+            Err(ierr(Error::PqSize))
+        );
+    }
+
+    // PqBonsai does not stand in for PqFalcon, and admits no scheme but 3
+    for other in [0, 2, 4, 16] {
+        let s = S(pq_script_sig(&sig, &pk).0).d(&kh).n(other);
+        assert_eq!(
+            eval(&s.op(OP_CHECKPQSIG), PQ | BONSAI, &checker).map(|_| ()),
+            Err(Error::PqScheme),
+            "scheme {other}"
+        );
+    }
+}
+
+/// `OP_CHECKPQMULTISIG` is not implemented yet: under every flag it behaves as the unassigned
+/// byte 0xc4, and it adds no sigops.
+#[test]
+fn pq_multisig_is_a_bad_opcode() {
+    let checker = Mock {
+        pq_any: true,
+        ..Mock::default()
+    };
+    let output = |op| S::new().d(&[0x33; 32]).n(2).op(op);
+    let skipped = |op, n: usize| {
+        S::new()
+            .op(OP_0)
+            .op(OP_IF)
+            .raw(&vec![op; n])
+            .op(OP_ENDIF)
+            .op(OP_1)
+    };
+    let all = CSV | VAULT | PQ | FALCON | BONSAI;
+    for flags in [Flags::empty(), PQ, PQ | FALCON, all, STANDARD | all] {
+        let run = |s: S| eval(&s, flags, &checker).map(|st| st.len());
+        assert_eq!(run(output(OP_CHECKPQMULTISIG)), Err(Error::BadOpcode));
+        // 199 with OP_IF and OP_ENDIF are the 201 counted operations; one more is too many
+        for (n, expect) in [(199, Ok(1)), (200, Err(Error::OpCount))] {
+            assert_eq!(run(skipped(OP_CHECKPQMULTISIG, n)), expect);
+            assert_eq!(run(skipped(0xc4, n)), expect);
+        }
+        // the operation limit is reported before the bad opcode
+        let over = |op| S::new().op(OP_1).raw(&[0x61; 201]).op(op);
+        assert_eq!(run(over(OP_CHECKPQMULTISIG)), Err(Error::OpCount));
+        assert_eq!(run(over(0xc4)), Err(Error::OpCount));
+    }
+    assert_eq!(*checker.pq_calls.borrow(), 0);
+    assert_eq!(output(OP_CHECKPQMULTISIG).code().pq_sig_op_count(), 0);
+    assert_eq!(output(OP_CHECKPQMULTISIG).code().sig_op_count(false), 0);
 }
 
 #[test]

@@ -7,10 +7,12 @@
 //!   BIP112 with height-based locks only;
 //! - `OP_CHECKSETSIG` (0xc0) and `OP_CHECKSETDORMANT` (0xc1) under [`Flags::Vault`] (bit 11);
 //! - `OP_CHECKPQSIG` (0xc2) under [`Flags::Pq`] (bit 13, the PQREADY upgrade), scheme 0x02
-//!   (Falcon) only with [`Flags::PqFalcon`] (bit 12).
+//!   (Falcon) only with [`Flags::PqFalcon`] (bit 12), scheme 0x03 (Bonsai) only with
+//!   [`Flags::PqBonsai`] (bit 14);
+//! - `OP_CHECKPQMULTISIG` (0xc3) under [`Flags::Pq`], see [`crate::pq_multisig`].
 //!
 //! Without the flags every byte here behaves exactly as upstream: 0xb2 is `OP_NOP3` and
-//! 0xc0–0xc2 are [`Bad::Unknown`] opcodes, decoded as such in every build (so parsing, `asm` and
+//! 0xc0–0xc3 are [`Bad::Unknown`] opcodes, decoded as such in every build (so parsing, `asm` and
 //! upstream's test vectors are unchanged). The flags decide only how they evaluate. 0xbb–0xbf are
 //! never assigned: DigiByte's opcodes there depend on Tapscript, which Ycash does not have.
 //!
@@ -18,6 +20,7 @@
 //! [`Flags::Vault`]: interpreter::Flags::Vault
 //! [`Flags::Pq`]: interpreter::Flags::Pq
 //! [`Flags::PqFalcon`]: interpreter::Flags::PqFalcon
+//! [`Flags::PqBonsai`]: interpreter::Flags::PqBonsai
 
 use alloc::vec::Vec;
 
@@ -27,7 +30,7 @@ use crate::{
     interpreter::{self, Error, Flags, SET_SIG_SIZE, SignatureChecker, State},
     num,
     opcode::{Bad, PossiblyBad},
-    script, signature,
+    pq_multisig, script, signature,
 };
 
 /// The post-quantum scheme registry the interpreter needs (ycash6 `crypto/pq/scheme.h`). The
@@ -39,6 +42,8 @@ pub mod pq {
     pub const SCHEME_SLH_DSA_SHA2_128S: u8 = 0x01;
     /// FN-DSA-512 (Falcon-512, padded). Active only with `Flags::PqFalcon`.
     pub const SCHEME_FN_DSA_512: u8 = 0x02;
+    /// Bonsai. Active only with `Flags::PqBonsai`, and only for plain coins ([`is_plain_scheme`]).
+    pub const SCHEME_BONSAI: u8 = 0x03;
     /// The size of a key hash, `SHA256(scheme || pk)`.
     pub const KEYHASH_SIZE: usize = 32;
     /// The largest chunk of a key or signature (`MAX_SCRIPT_ELEMENT_SIZE`).
@@ -51,6 +56,7 @@ pub mod pq {
         match scheme {
             SCHEME_SLH_DSA_SHA2_128S => 32,
             SCHEME_FN_DSA_512 => 897,
+            SCHEME_BONSAI => 40,
             _ => 0,
         }
     }
@@ -61,13 +67,20 @@ pub mod pq {
         match scheme {
             SCHEME_SLH_DSA_SHA2_128S => 7856,
             SCHEME_FN_DSA_512 => 666,
+            SCHEME_BONSAI => 7812,
             _ => 0,
         }
     }
 
-    /// True for a registered scheme (activation is the caller's flag).
+    /// True for a scheme a vault owner may use (activation is the caller's flag).
     pub const fn is_known_scheme(scheme: u8) -> bool {
         matches!(scheme, SCHEME_SLH_DSA_SHA2_128S | SCHEME_FN_DSA_512)
+    }
+
+    /// True for a scheme a plain coin may use, [`is_known_scheme`] and Bonsai (activation is the
+    /// caller's flag).
+    pub const fn is_plain_scheme(scheme: u8) -> bool {
+        is_known_scheme(scheme) || scheme == SCHEME_BONSAI
     }
 
     /// `SHA256(scheme || pk)`.
@@ -91,6 +104,8 @@ pub enum VaultOp {
     OP_CHECKSETDORMANT = 0xc1,
     /// `(sig_1 .. sig_s s pk_1 .. pk_p p keyHash schemeId -- bool)`: a post-quantum signature.
     OP_CHECKPQSIG = 0xc2,
+    /// A post-quantum k-of-n multisig ([`crate::pq_multisig`]).
+    OP_CHECKPQMULTISIG = 0xc3,
 }
 
 impl VaultOp {
@@ -100,6 +115,7 @@ impl VaultOp {
             0xc0 => Some(Self::OP_CHECKSETSIG),
             0xc1 => Some(Self::OP_CHECKSETDORMANT),
             0xc2 => Some(Self::OP_CHECKPQSIG),
+            0xc3 => Some(Self::OP_CHECKPQMULTISIG),
             _ => None,
         }
     }
@@ -110,11 +126,11 @@ impl VaultOp {
     }
 
     /// The verification flag that makes the opcode evaluate: [`Flags::Vault`] for the set
-    /// opcodes, [`Flags::Pq`] for `OP_CHECKPQSIG`.
+    /// opcodes, [`Flags::Pq`] for the post-quantum ones.
     pub const fn flag(self) -> Flags {
         match self {
             Self::OP_CHECKSETSIG | Self::OP_CHECKSETDORMANT => Flags::Vault,
-            Self::OP_CHECKPQSIG => Flags::Pq,
+            Self::OP_CHECKPQSIG | Self::OP_CHECKPQMULTISIG => Flags::Pq,
         }
     }
 
@@ -124,6 +140,7 @@ impl VaultOp {
             Self::OP_CHECKSETSIG => "OP_CHECKSETSIG",
             Self::OP_CHECKSETDORMANT => "OP_CHECKSETDORMANT",
             Self::OP_CHECKPQSIG => "OP_CHECKPQSIG",
+            Self::OP_CHECKPQMULTISIG => "OP_CHECKPQMULTISIG",
         }
     }
 }
@@ -159,6 +176,9 @@ pub fn pq_sig_op_count(code: &script::Code) -> u32 {
         match item {
             Ok(PossiblyBad::Bad(Bad::Unknown(b))) if b == VaultOp::OP_CHECKPQSIG.encode() => {
                 n = n.saturating_add(pq::SIGOP_COST)
+            }
+            Ok(PossiblyBad::Bad(Bad::Unknown(b))) if b == VaultOp::OP_CHECKPQMULTISIG.encode() => {
+                n = n.saturating_add(pq_multisig::SIGOP_COST)
             }
             Ok(_) | Err(crate::opcode::Error::Disabled(_) | crate::opcode::Error::PushSize(_)) => {}
             Err(crate::opcode::Error::Read { .. }) => break,
@@ -216,6 +236,7 @@ pub(crate) fn eval(
             VaultOp::OP_CHECKSETSIG => eval_check_set_sig(script, checker, &mut state)?,
             VaultOp::OP_CHECKSETDORMANT => eval_check_set_dormant(checker, &mut state)?,
             VaultOp::OP_CHECKPQSIG => eval_check_pq_sig(flags, script, checker, &mut state)?,
+            VaultOp::OP_CHECKPQMULTISIG => pq_multisig::eval(flags, script, checker, &mut state)?,
         }
     }
     if state.stack.len() + state.altstack().len() > interpreter::MAX_STACK_DEPTH {
@@ -299,14 +320,17 @@ fn eval_check_pq_sig(
     }
     let stack = &mut state.stack;
 
-    // 1. A registered scheme (0x02 only with PqFalcon) and a 32-byte key hash. Consensus requires
-    //    one-byte elements; push minimality is MinimalData's (policy).
+    // 1. A registered scheme (0x02 only with PqFalcon, 0x03 only with PqBonsai) and a 32-byte key
+    //    hash. Consensus requires one-byte elements; push minimality is MinimalData's (policy).
     stack.check_len(2)?;
     let scheme = match stack.rget(0)?.as_slice() {
-        [s] if pq::is_known_scheme(*s) => *s,
+        [s] if pq::is_plain_scheme(*s) => *s,
         _ => return Err(Error::PqScheme),
     };
     if scheme == pq::SCHEME_FN_DSA_512 && !flags.contains(Flags::PqFalcon) {
+        return Err(Error::PqScheme);
+    }
+    if scheme == pq::SCHEME_BONSAI && !flags.contains(Flags::PqBonsai) {
         return Err(Error::PqScheme);
     }
     let key_hash: [u8; pq::KEYHASH_SIZE] =

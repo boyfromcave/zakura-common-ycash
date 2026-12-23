@@ -99,6 +99,19 @@ pub enum Error {
     #[error("more than one OP_CHECKPQSIG in a script evaluation")]
     PqCount,
 
+    // Ycash post-quantum multisig (`OP_CHECKPQMULTISIG`); ycash6 `SCRIPT_ERR_PQ_MULTISIG_*`.
+    #[error("OP_CHECKPQMULTISIG policy malformed")]
+    PqMultisigPolicy,
+
+    #[error("OP_CHECKPQMULTISIG policy does not match the output")]
+    PqMultisigHash,
+
+    #[error("OP_CHECKPQMULTISIG key not in the policy or out of order")]
+    PqMultisigKey,
+
+    #[error("OP_CHECKPQMULTISIG signature invalid")]
+    PqMultisigSig,
+
     // extensions (these don’t exist in C++, and thus map to `UnknownError`)
     /// Corresponds to the `scriptnum_error` exception in C++.
     #[error("script number error: {0}")]
@@ -224,6 +237,11 @@ bitflags::bitflags! {
         /// upgrade (ycash6 `SCRIPT_VERIFY_PQ`). Without it 0xc2 is a bad opcode exactly as
         /// upstream, whether or not [`Flags::Vault`] is set.
         const Pq = 1 << 13;
+
+        /// Admit `OP_CHECKPQSIG` scheme 0x03 (Bonsai). Only meaningful beside [`Flags::Pq`], and
+        /// set from the network's Bonsai height (ycash6 `SCRIPT_VERIFY_PQ_BONSAI`). Without it
+        /// scheme 0x03 fails with [`Error::PqScheme`].
+        const PqBonsai = 1 << 14;
     }
 }
 
