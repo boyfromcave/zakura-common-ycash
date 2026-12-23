@@ -382,4 +382,6 @@ fn eval_check_pq_sig(
 }
 
 #[cfg(test)]
+mod flag_guard_tests;
+#[cfg(test)]
 mod tests;
