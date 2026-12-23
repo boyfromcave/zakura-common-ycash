@@ -126,7 +126,7 @@ the nightly lanes and `crates/orchard/benches/README.md`'s own pin are unchanged
 fork by git rev, but a change to toolchain files alone needs no new rev there: kogany's own
 `rust-toolchain.toml` decides the compiler for its builds.
 
-To bump it, in one PR to `upgrade/vault`, together with kogany's (its `.github/README-kogany.md`,
+To bump it, in one PR to `upgrade/pqready`, together with kogany's (its `.github/README-kogany.md`,
 "The Rust toolchain"):
 
 1. Pick a released stable version; install it with `rustup toolchain install <ver> -c clippy,rustfmt`.
@@ -176,6 +176,6 @@ fresh fork or a repository where they were turned off again:
 2. Set the default branch to `upgrade/pqready` before relying on any scheduled run.
 3. Nothing has to be disabled: the off set lives in `.github/workflows-off/`, and every other
    workflow triggers only on the fork's branches (Triggers above).
-4. Rulesets on `upgrade/vault` (`vaults/kogany-compat` is a record since 2026-11-05, never
+4. Rulesets on `upgrade/pqready` (`vaults/kogany-compat` is a record since 2026-11-05, never
    committed to), after the first green run: require
    `workflow triggers`, `ci.yml`'s `test-success`, and the security checks.
