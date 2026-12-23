@@ -58,7 +58,10 @@ impl<'params, C: CurveAffine> VerificationStrategy<'params, C> for SingleVerifie
     ) -> Result<Self::Output, Error> {
         let guard = f(self.msm)?;
         let msm = guard.use_challenges();
-        if msm.eval() {
+        // The IPA challenge expansion normally produces random-like,
+        // full-width generator coefficients. Correctness does not depend on
+        // their density.
+        if msm.eval_full_width() {
             Ok(())
         } else {
             Err(Error::ConstraintSystemFailure)
@@ -304,7 +307,13 @@ fn verify_proof_with_instance_commitments<
         // Fixed evaluations are shared across every circuit in this proof.
         // Compute their pure gate subexpressions once, then reuse the same
         // scratch slots for each circuit's advice and instance evaluations.
-        let mut gate_values = vk.verifier_expressions.common_values(&fixed_evals);
+        let gate_values = vk.verifier_expressions.common_values(&fixed_evals);
+        let gate_roots = vk.verifier_expressions.evaluate_all(
+            &gate_values,
+            &fixed_evals,
+            &advice_evals.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            &instance_evals.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        );
 
         // Compute the expected value of h(x)
         let expressions = advice_evals
@@ -312,48 +321,45 @@ fn verify_proof_with_instance_commitments<
             .zip(instance_evals.iter())
             .zip(permutations_evaluated.iter())
             .zip(lookups_evaluated.iter())
-            .flat_map(|(((advice_evals, instance_evals), permutation), lookups)| {
-                let fixed_evals = &fixed_evals;
-                let gates = vk.verifier_expressions.evaluate(
-                    &mut gate_values,
-                    fixed_evals,
-                    advice_evals,
-                    instance_evals,
-                );
-                std::iter::empty()
-                    // Evaluate the circuit using the custom gates provided
-                    .chain(gates)
-                    .chain(permutation.expressions(
-                        vk,
-                        &vk.cs.permutation,
-                        &permutations_common,
-                        advice_evals,
-                        fixed_evals,
-                        instance_evals,
-                        l_0,
-                        l_last,
-                        l_blind,
-                        beta,
-                        gamma,
-                        x,
-                    ))
-                    .chain(lookups.iter().zip(vk.cs.lookups.iter()).flat_map(
-                        move |(p, argument)| {
-                            p.expressions(
-                                l_0,
-                                l_last,
-                                l_blind,
-                                argument,
-                                theta,
-                                beta,
-                                gamma,
-                                advice_evals,
-                                fixed_evals,
-                                instance_evals,
-                            )
-                        },
-                    ))
-            });
+            .zip(gate_roots)
+            .flat_map(
+                |((((advice_evals, instance_evals), permutation), lookups), gates)| {
+                    let fixed_evals = &fixed_evals;
+                    std::iter::empty()
+                        // Evaluate the circuit using the custom gates provided
+                        .chain(gates)
+                        .chain(permutation.expressions(
+                            vk,
+                            &vk.cs.permutation,
+                            &permutations_common,
+                            advice_evals,
+                            fixed_evals,
+                            instance_evals,
+                            l_0,
+                            l_last,
+                            l_blind,
+                            beta,
+                            gamma,
+                            x,
+                        ))
+                        .chain(lookups.iter().zip(vk.cs.lookups.iter()).flat_map(
+                            move |(p, argument)| {
+                                p.expressions(
+                                    l_0,
+                                    l_last,
+                                    l_blind,
+                                    argument,
+                                    theta,
+                                    beta,
+                                    gamma,
+                                    advice_evals,
+                                    fixed_evals,
+                                    instance_evals,
+                                )
+                            },
+                        ))
+                },
+            );
 
         vanishing.verify(params, expressions, y, xn)
     };
@@ -590,5 +596,121 @@ mod tests {
                 .unwrap()
                 .install(check);
         }
+    }
+
+    /// The batch verifier learns where a proof's points are and decodes them
+    /// ahead of reading; neither a learned nor a wrong layout may change any
+    /// result.
+    #[cfg(feature = "batch")]
+    #[test]
+    fn batch_verifier_point_layouts_never_change_results() {
+        use ff::Field;
+
+        use super::BatchVerifier;
+
+        const K: u32 = 4;
+        let params = Params::<EqAffine>::new(K);
+        let empty_circuit = TestCircuit {
+            value: Value::unknown(),
+        };
+        let keygen = || {
+            let vk = keygen_vk(&params, &empty_circuit).expect("keygen_vk should not fail");
+            keygen_pk(&params, vk, &empty_circuit).expect("keygen_pk should not fail")
+        };
+        let pk = keygen();
+
+        // Two proofs over two circuit instances each, and one over three.
+        let prove = |values: &[u64]| {
+            let public = values
+                .iter()
+                .map(|&v| vec![Fp::from(v)])
+                .collect::<Vec<_>>();
+            let circuits = public
+                .iter()
+                .map(|p| TestCircuit {
+                    value: Value::known(p[0]),
+                })
+                .collect::<Vec<_>>();
+            let columns = public.iter().map(|p| [p.as_slice()]).collect::<Vec<_>>();
+            let instances = columns.iter().map(|c| c.as_slice()).collect::<Vec<_>>();
+            let mut transcript = Blake2bWrite::<_, _, Challenge255<_>>::init(Vec::new());
+            create_proof(&params, &pk, &circuits, &instances, rng(), &mut transcript)
+                .expect("proof generation should not fail");
+            let owned = public.iter().map(|p| vec![p.clone()]).collect::<Vec<_>>();
+            (owned, transcript.finalize())
+        };
+        let a = prove(&[1, 2]);
+        let b = prove(&[3, 4]);
+        let c = prove(&[5, 6, 7]);
+
+        let batch = |vk: &crate::plonk::VerifyingKey<EqAffine>,
+                     proofs: &[&(Vec<Vec<Vec<Fp>>>, Vec<u8>)]| {
+            let mut batch = BatchVerifier::new();
+            for (instances, proof) in proofs {
+                batch.add_proof(instances.clone(), proof.clone());
+            }
+            batch.finalize(&params, vk)
+        };
+        let vk = pk.get_vk();
+        let layouts = vk.proof_point_layouts();
+
+        // A proof whose transcript cannot be read completely records nothing.
+        let mut truncated_a = a.clone();
+        truncated_a.1.truncate(a.1.len() / 2);
+        assert!(!batch(vk, &[&truncated_a]));
+        assert!(layouts.get(2).is_none());
+
+        // A proof read completely records its shape's layout, whether or not
+        // the batch's final check accepts it: the read pattern depends only on
+        // the key and the circuit-instance count.
+        let mut wrong_instances = a.clone();
+        wrong_instances.0[0][0][0] += Fp::ONE;
+        assert!(!batch(vk, &[&wrong_instances]));
+        let ranges = layouts
+            .get(2)
+            .expect("a fully read two-instance proof records its layout");
+        assert!(batch(vk, &[&a]));
+        assert!(!ranges.is_empty());
+        assert!(batch(vk, &[&c]));
+        assert!(layouts.get(3).is_some());
+
+        // Later batches decode ahead and keep every result.
+        assert!(batch(vk, &[&a, &b, &c]));
+        assert!(!batch(vk, &[&wrong_instances, &b]));
+
+        // A point replaced by a non-point, and a truncated proof, fail with
+        // and without a learned layout.
+        let mut bad_point = b.clone();
+        bad_point.1[ranges[0].start..ranges[0].start + 32].copy_from_slice(&[0xff; 32]);
+        let mut truncated = b.clone();
+        truncated.1.truncate(ranges[ranges.len() / 2].start);
+        let fresh = keygen();
+        for vk in [vk, fresh.get_vk()] {
+            assert!(!batch(vk, &[&a, &bad_point]));
+            assert!(!batch(vk, &[&a, &truncated]));
+        }
+
+        // A wrong layout, here every 32-byte slot including scalars, costs
+        // only speed.
+        let poisoned = keygen();
+        let every_slot = std::iter::once(0..b.1.len()).collect();
+        poisoned
+            .get_vk()
+            .proof_point_layouts()
+            .insert(2, every_slot);
+        assert!(batch(poisoned.get_vk(), &[&a, &b]));
+        assert!(!batch(poisoned.get_vk(), &[&a, &bad_point]));
+        assert!(!batch(poisoned.get_vk(), &[&wrong_instances, &b]));
+
+        // Other shapes may evict these layouts, but relearning them must
+        // preserve both acceptance and rejection.
+        for shape in 4..4 + crate::plonk::ProofPointLayouts::MAX_SHAPES {
+            layouts.insert(shape, std::iter::once(0..32).collect());
+        }
+        assert!(layouts.get(2).is_none());
+        assert!(layouts.get(3).is_none());
+        assert!(batch(vk, &[&a, &b, &c]));
+        assert!(!batch(vk, &[&wrong_instances, &b]));
+        assert!(!batch(vk, &[&a, &bad_point]));
     }
 }

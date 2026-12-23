@@ -10,11 +10,86 @@ internal implementation details are not tracked here.
 
 ## [Unreleased]
 
-## [5.0.0-rc.1] - 2026-10-31
+## [5.4.0] - 2026-11-10
+
+### Changed
+
+- Sped up proving over the Pasta fields on x86-64 builds with AVX2 (including
+  the forced `x86_64-asm` backend) by running FFT butterflies four at a time
+  in AVX2; Orchard proofs are about 4% faster
+  ([#721](https://github.com/zakura-core/common/pull/721)).
+- Sped up proving over the Pasta fields on x86-64 builds with AVX2 (including
+  the forced `x86_64-asm` backend) by accumulating the quotient evaluator's
+  weighted sums four rows at a time in AVX2; Orchard proofs are about 4–7%
+  faster
+  ([#722](https://github.com/zakura-core/common/pull/722)).
+- Sped up batch verification by coalescing the batch's MSM terms once, folding
+  each proof's terms at the verifying key's commitments into one scalar per
+  commitment, and building multiopen point sets with bit masks; Orchard batch
+  validation spends about a third less time in multiopen
+  ([#726](https://github.com/zakura-core/common/pull/726)).
+- Sped up proof verification for proofs of two or more circuits (such as
+  Orchard bundles) by evaluating the custom gates of two circuits per pass
+  ([#727](https://github.com/zakura-core/common/pull/727)).
+
+## [5.3.0] - 2026-11-06
+
+### Changed
+
+- Sped up batch verification of Orchard-shaped proofs whose instance columns
+  repeat a first-row value, such as the anchor shared by a bundle's Actions
+  ([#713](https://github.com/zakura-core/common/pull/713)).
+
+## [5.2.0] - 2026-11-04
+
+### Changed
+
+- With the `multicore` feature, `BatchVerifier::finalize` splits the batch's
+  instance commitments across the thread pool instead of computing them in one
+  serial pass. Results are unchanged. On a 4-thread pool this made 8- to
+  64-proof Orchard batches about 13–15% faster
+  ([#684](https://github.com/zakura-core/common/pull/684)).
+- `BatchVerifier::finalize` commits Orchard-shaped instance columns (seven
+  full-width rows, then three Boolean flags) through a doubling-free GLV table
+  with batched affine sums, making that step about 2× faster. The table, about
+  0.53 MiB, is built on first use and shared by clones of the `Params`. Other
+  instance shapes keep the existing path, and results are unchanged
+  ([#687](https://github.com/zakura-core/common/pull/687)).
+- `arithmetic::best_multiexp` forwards to
+  `pasta_curves::arithmetic::best_multiexp_vartime`. Its parallel
+  Signed-Booth path combines window sums serially, cutting its doubling work
+  ([#688](https://github.com/zakura-core/common/pull/688)).
+- `arithmetic::best_fft` and `arithmetic::recursive_butterfly_arithmetic` now
+  run the two halves in parallel only for the first `ceil(log2(threads))`
+  levels of recursion and recurse serially below that, rather than joining at
+  every level down to single butterflies
+  ([#689](https://github.com/zakura-core/common/pull/689)).
+- `BatchVerifier::finalize` decodes each proof's points together before
+  reading its transcript, at offsets learned from the first proof of each
+  shape and cached on the `VerifyingKey`. Results are unchanged
+  ([#694](https://github.com/zakura-core/common/pull/694)).
+- The final multiscalar multiplication rebuilds its bases without re-checking
+  the curve equation, which their coordinates already satisfy
+  ([#696](https://github.com/zakura-core/common/pull/696)).
+- Batch verification with `multicore` sorts the final MSM's terms in
+  parallel, about 2% faster for a 64-bundle Orchard batch
+  ([#699](https://github.com/zakura-core/common/pull/699)).
+
+### Fixed
+
+- Bounded the memory retained for batch-verification proof layouts and allowed
+  new proof shapes to replace old cache entries
+  ([#698](https://github.com/zakura-core/common/pull/698)).
+
+## [5.0.0] - 2026-11-02
 
 ### Changed
 
 - Stopped enabling `ff`'s `bits` feature ([#626](https://github.com/zakura-core/common/pull/626)).
+- Built-in single and batch verifiers now use optimized full-width identity
+  multiscalar multiplications when supported, reducing measured verification
+  latency by about 1–2%
+  ([#292](https://github.com/zakura-core/common/pull/292)).
 
 ## [4.0.0] - 2026-10-20
 

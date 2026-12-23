@@ -9,11 +9,12 @@ use std::sync::Arc;
 use super::{VerificationStrategy, validate_instances, verify_proof_with_instance_commitments};
 use crate::{
     INSTANCE_WINDOW_BITS, INSTANCE_WINDOW_ENTRIES_PER_BASE, InstanceWindowTable,
-    MAX_CACHED_INSTANCE_ROWS,
+    MAX_CACHED_INSTANCE_ROWS, PREPARED_INSTANCE_DENSE_ROWS, PREPARED_INSTANCE_ROWS,
+    instance_flag_mask,
     multicore::{IntoParallelIterator, TryFoldAndReduce},
     plonk::{Error, VerifyingKey, commit_instance},
     poly::commitment::{Guard, MSM, Params},
-    transcript::{Blake2bRead, EncodedChallenge},
+    transcript::{EncodedChallenge, PrefetchedBlake2bRead},
 };
 
 const SERIAL_INSTANCE_WINDOW_BITS: usize = 8;
@@ -182,6 +183,35 @@ impl<C: CurveAffine> InstanceFixedWindowTable<C> {
         commitments
     }
 
+    /// Commits every column, splitting the columns into one contiguous chunk
+    /// per worker. Each chunk runs [`Self::commit_batch`] on its own
+    /// accumulators, so the result is identical to one serial call.
+    ///
+    /// A chunk never drops below the lockstep threshold, so splitting never
+    /// moves a column from the lockstep path to per-column commitments.
+    fn commit_batch_parallel(
+        &self,
+        params: &Params<C>,
+        instances: &[&[C::Scalar]],
+    ) -> Vec<C::Curve> {
+        let chunk_len = instances
+            .len()
+            .div_ceil(crate::multicore::current_num_threads())
+            .max(MIN_LOCKSTEP_INSTANCE_COLUMNS);
+        if chunk_len >= instances.len() {
+            return self.commit_batch(params, instances);
+        }
+        (0..instances.len().div_ceil(chunk_len))
+            .into_par_iter()
+            .map(|chunk| {
+                let start = chunk * chunk_len;
+                let end = (start + chunk_len).min(instances.len());
+                self.commit_batch(params, &instances[start..end])
+            })
+            .collect::<Vec<_>>()
+            .concat()
+    }
+
     #[cfg(test)]
     fn retained_bytes(&self) -> usize {
         self.multiples.len() * core::mem::size_of::<C>()
@@ -289,14 +319,16 @@ fn compute_batch_instance_commitments<C: CurveAffine>(
         item_column_counts.push(item.instances.iter().map(Vec::len).collect::<Vec<_>>());
     }
 
-    let table = InstanceFixedWindowTable::new(params, max_cached_instance_len);
     let instances = items
         .iter()
         .flat_map(|item| item.instances.iter())
         .flat_map(|instances| instances.iter())
         .map(Vec::as_slice)
         .collect::<Vec<_>>();
-    let projective = table.commit_batch(params, &instances);
+    let projective = commit_glv_instances(params, &instances).unwrap_or_else(|| {
+        InstanceFixedWindowTable::new(params, max_cached_instance_len)
+            .commit_batch_parallel(params, &instances)
+    });
     let mut affine = vec![C::identity(); projective.len()];
     C::Curve::batch_normalize(&projective, &mut affine);
     let mut affine = affine.into_iter();
@@ -312,6 +344,163 @@ fn compute_batch_instance_commitments<C: CurveAffine>(
     assert!(affine.next().is_none());
 
     Ok(commitments)
+}
+
+/// Commits every column with the doubling-free GLV table when every column
+/// has the one-column Orchard instance shape: [`PREPARED_INSTANCE_DENSE_ROWS`]
+/// full-width rows followed by [`crate::PREPARED_INSTANCE_BOOLEAN_ROWS`] Boolean
+/// rows. The columns are split into one contiguous chunk per worker.
+///
+/// Returns `None`, committing nothing, if any column has another length or a
+/// Boolean row that is neither zero nor one, or if the params have no GLV
+/// table; the caller then uses the generic fixed-window path.
+fn commit_glv_instances<C: CurveAffine>(
+    params: &Params<C>,
+    instances: &[&[C::Scalar]],
+) -> Option<Vec<C::Curve>> {
+    if instances.is_empty()
+        || instances
+            .iter()
+            .any(|column| column.len() != PREPARED_INSTANCE_ROWS)
+    {
+        return None;
+    }
+    let masks = instances
+        .iter()
+        .map(|column| instance_flag_mask(column))
+        .collect::<Option<Vec<_>>>()?;
+    let table = params.glv_instance_table()?;
+
+    let chunk_len = instances
+        .len()
+        .div_ceil(crate::multicore::current_num_threads());
+    Some(
+        (0..instances.len().div_ceil(chunk_len))
+            .into_par_iter()
+            .map(|chunk| {
+                let start = chunk * chunk_len;
+                let end = (start + chunk_len).min(instances.len());
+                let columns = &instances[start..end];
+                let (shared, shared_values) = shared_first_rows(columns);
+                // A column whose first row is shared leaves it out of its own
+                // sum (the shared term is added below), so only those columns'
+                // dense rows are copied, with the first row zeroed. The other
+                // columns are read in place.
+                let zeroed = columns
+                    .iter()
+                    .zip(&shared)
+                    .filter(|(_, shared)| shared.is_some())
+                    .map(|(column, _)| {
+                        let mut rows: [C::Scalar; PREPARED_INSTANCE_DENSE_ROWS] = column
+                            [..PREPARED_INSTANCE_DENSE_ROWS]
+                            .try_into()
+                            .expect("checked column length");
+                        rows[0] = C::Scalar::ZERO;
+                        rows
+                    })
+                    .collect::<Vec<_>>();
+                let mut zeroed = zeroed.iter();
+                // One batched call per chunk: the dense sums and the shared
+                // first-row terms share their affine reduction and its
+                // inversions. A one-scalar sum touches only the first base.
+                let dense = columns
+                    .iter()
+                    .zip(&shared)
+                    .map(|(column, shared)| match shared {
+                        Some(_) => &zeroed.next().expect("one copy per shared column")[..],
+                        None => &column[..PREPARED_INSTANCE_DENSE_ROWS],
+                    })
+                    .chain(shared_values.iter().map(core::slice::from_ref))
+                    .collect::<Vec<_>>();
+                let sums = table.dense.sum_batch_vartime(&dense);
+                // `zip` would silently drop columns if an implementation
+                // returned fewer sums than it was given.
+                debug_assert_eq!(sums.len(), dense.len(), "one sum per column");
+                let (sums, shared_terms) = sums.split_at(columns.len());
+                sums.iter()
+                    .zip(&masks[start..end])
+                    .zip(&shared)
+                    .map(|((sum, &mask), shared)| {
+                        let commitment = table.offsets[mask] + sum;
+                        match shared {
+                            Some(index) => commitment + shared_terms[*index],
+                            None => commitment,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+            .concat(),
+    )
+}
+
+/// Finds the first-row values that two or more of `columns` repeat.
+///
+/// In Orchard's instance shape the first row is the anchor: every Action of a
+/// bundle commits the same one, and bundles built against the same tree state
+/// share it too, so its term $[v] L_0$ is evaluated once per repeated value.
+/// Returns, per column, the index of its value in the returned repeated
+/// values, or `None` for a value that appears only once (which stays in that
+/// column's own sum).
+///
+/// Each worker groups only its own chunk of columns. Grouping the whole batch
+/// first would put a serial pass and a second parallel stage ahead of the
+/// column sums, which costs more than a pair of columns saves on a wide pool.
+fn shared_first_rows<F: PrimeField>(columns: &[&[F]]) -> (Vec<Option<usize>>, Vec<F>) {
+    let mut shared = vec![None; columns.len()];
+    let mut values = Vec::new();
+    if columns.len() < 2 {
+        return (shared, values);
+    }
+    let reprs = columns
+        .iter()
+        .map(|column| column[0].to_repr())
+        .collect::<Vec<_>>();
+    let mut order = (0..columns.len()).collect::<Vec<_>>();
+    order.sort_unstable_by(|&a, &b| reprs[a].as_ref().cmp(reprs[b].as_ref()));
+    for run in order.chunk_by(|&a, &b| reprs[a].as_ref() == reprs[b].as_ref()) {
+        if let [first, _, ..] = run {
+            for &column in run {
+                shared[column] = Some(values.len());
+            }
+            values.push(columns[*first][0]);
+        }
+    }
+    (shared, values)
+}
+
+/// Decodes the point runs of `proof` at `ranges` together, ahead of reading it.
+///
+/// Each result equals `from_bytes` of the bytes at its offset (see
+/// [`CurveAffine::batch_decode`]); offsets past the end of the proof are
+/// skipped, and the transcript reports those reads as truncation.
+fn prefetch_points<C: CurveAffine>(
+    proof: &[u8],
+    ranges: &[std::ops::Range<usize>],
+) -> Vec<(usize, Option<C>)> {
+    let len = C::Repr::default().as_ref().len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let (offsets, encodings): (Vec<usize>, Vec<C::Repr>) = ranges
+        .iter()
+        .filter_map(|range| {
+            let bytes = proof.get(range.start..range.end.min(proof.len()))?;
+            Some((range.start, bytes))
+        })
+        .flat_map(|(start, bytes)| {
+            bytes.chunks_exact(len).enumerate().map(move |(i, bytes)| {
+                let mut repr = C::Repr::default();
+                repr.as_mut().copy_from_slice(bytes);
+                (start + i * len, repr)
+            })
+        })
+        .unzip();
+    offsets
+        .into_iter()
+        .zip(C::batch_decode(&encodings))
+        .map(|(offset, point)| (offset, Option::from(point)))
+        .collect()
 }
 
 /// A verifier that checks multiple proofs in a batch. **This requires the
@@ -355,6 +544,14 @@ where
         }
 
         let items = self.items;
+        // The verifying key's commitments recur in every proof; summing their
+        // scalars per proof lets the final MSM skip coalescing the rest.
+        let known = Arc::new(crate::poly::commitment::KnownTerms::new(
+            vk.fixed_commitments
+                .iter()
+                .chain(vk.permutation.commitments())
+                .copied(),
+        ));
         let instance_commitments = match compute_batch_instance_commitments(params, vk, &items) {
             Ok(instance_commitments) => instance_commitments,
             Err(_) => return false,
@@ -387,16 +584,35 @@ where
                     C::Scalar::try_random(&mut SysRng).expect("system randomness must be available")
                 };
                 let strategy = BatchStrategy::new(params, rho_i);
-                let mut transcript = Blake2bRead::init(&item.proof[..]);
-                verify_proof_with_instance_commitments(
+                let layouts = vk.proof_point_layouts();
+                let circuits = item.instances.len();
+                let mut transcript = match layouts.get(circuits) {
+                    Some(ranges) => PrefetchedBlake2bRead::with_prefetched(
+                        &item.proof[..],
+                        prefetch_points(&item.proof, &ranges),
+                    ),
+                    None => PrefetchedBlake2bRead::recording(&item.proof[..]),
+                };
+                let result = verify_proof_with_instance_commitments(
                     params,
                     vk,
                     strategy,
                     &instances,
                     instance_commitments,
                     &mut transcript,
-                )
-                .map_err(|e| {
+                );
+                let mut result = result;
+                if let Ok(msm) = &mut result {
+                    msm.extract_known(&known);
+                }
+                // `Ok` means the transcript was read completely; the proof's
+                // validity is decided by the final MSM check.
+                if result.is_ok() {
+                    if let Some(ranges) = transcript.into_recorded() {
+                        layouts.insert(circuits, ranges);
+                    }
+                }
+                result.map_err(|e| {
                     tracing::debug!("Batch item {} failed verification: {}", i, e);
                     e
                 })
@@ -407,7 +623,13 @@ where
             );
 
         match final_msm {
-            Ok(msm) => msm.eval(),
+            // Each contribution passed through the IPA challenge expansion,
+            // which normally produces random-like, full-width coefficients,
+            // before being scaled into the batch. The batch coefficients are
+            // fresh, sampled after every proof equation is fixed, and discarded
+            // after this check, so batch verification explicitly accepts the
+            // variable-time MSM's timing leakage.
+            Ok(msm) => msm.eval_full_width(),
             Err(_) => false,
         }
     }
@@ -419,13 +641,42 @@ mod tests {
     use pasta_curves::{EpAffine, EqAffine, Fp, Fq};
 
     use super::{
-        InstanceFixedWindowTable, commit_instance_with_table, signed_fixed_window_digit,
-        signed_instance_window_count,
+        InstanceFixedWindowTable, commit_glv_instances, commit_instance_with_table,
+        shared_first_rows, signed_fixed_window_digit, signed_instance_window_count,
     };
     use crate::{
         INSTANCE_WINDOW_BITS, INSTANCE_WINDOW_ENTRIES_PER_BASE, MAX_CACHED_INSTANCE_ROWS,
         plonk::commit_instance, poly::commitment::Params,
     };
+
+    #[test]
+    fn point_run_prefetch_skips_missing_and_partial_encodings() {
+        use group::{Curve, Group};
+
+        fn check<C: crate::arithmetic::CurveAffine>() {
+            let encoding = C::Curve::generator().to_affine().to_bytes();
+            let width = encoding.as_ref().len();
+            let mut proof = encoding.as_ref().repeat(5);
+            proof[3 * width..4 * width].fill(0xff);
+            let ranges = [0..width, 2 * width..6 * width, usize::MAX..usize::MAX];
+            for cut in 0..=proof.len() {
+                let proof = &proof[..cut];
+                let expected = [0, 2 * width, 3 * width, 4 * width]
+                    .into_iter()
+                    .filter_map(|offset| {
+                        let bytes = proof.get(offset..offset + width)?;
+                        let mut encoding = C::Repr::default();
+                        encoding.as_mut().copy_from_slice(bytes);
+                        Some((offset, Option::from(C::from_bytes(&encoding))))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(super::prefetch_points::<C>(proof, &ranges), expected);
+            }
+        }
+
+        check::<EpAffine>();
+        check::<EqAffine>();
+    }
 
     #[test]
     fn signed_instance_windows_preserve_top_bit_carries() {
@@ -518,5 +769,277 @@ mod tests {
 
         check_curve!(EqAffine, Fp);
         check_curve!(EpAffine, Fq);
+    }
+
+    /// Orchard-shaped columns: seven full-width rows, then three flags taking
+    /// every mask in turn.
+    fn orchard_shaped_columns(count: u64) -> Vec<Vec<Fp>> {
+        (0..count)
+            .map(|column| {
+                let mut rows = (0..7u64)
+                    .map(|row| {
+                        let mut bytes = [0; 64];
+                        let mut x = (column * 16 + row).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                        for chunk in bytes.chunks_mut(8) {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            chunk.copy_from_slice(&x.to_le_bytes());
+                        }
+                        Fp::from_uniform_bytes(&bytes)
+                    })
+                    .collect::<Vec<_>>();
+                rows[(column % 7) as usize] = match column % 3 {
+                    0 => Fp::ZERO,
+                    1 => Fp::ONE,
+                    _ => -Fp::ONE,
+                };
+                rows.extend((0..3).map(|flag| {
+                    if (column >> flag) & 1 == 1 {
+                        Fp::ONE
+                    } else {
+                        Fp::ZERO
+                    }
+                }));
+                rows
+            })
+            .collect()
+    }
+
+    #[test]
+    fn glv_instance_commitments_match_fixed_window() {
+        let params = Params::<EqAffine>::new(7);
+        let table = InstanceFixedWindowTable::new(&params, 10);
+        let columns = orchard_shaped_columns(19);
+        let slices = columns.iter().map(Vec::as_slice).collect::<Vec<_>>();
+
+        let glv = commit_glv_instances(&params, &slices).expect("Orchard-shaped columns");
+        assert_eq!(glv, table.commit_batch(&params, &slices));
+        for (column, commitment) in slices.iter().zip(&glv) {
+            assert_eq!(*commitment, commit_instance(&params, column));
+        }
+    }
+
+    #[test]
+    fn glv_instance_commitments_decline_other_shapes() {
+        let params = Params::<EqAffine>::new(7);
+        let columns = orchard_shaped_columns(4);
+        let mut slices = columns.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        assert!(commit_glv_instances(&params, &[]).is_none());
+
+        // A column of another length declines the whole batch.
+        slices[2] = &columns[2][..9];
+        assert!(commit_glv_instances(&params, &slices).is_none());
+
+        // So does a Boolean row that is neither zero nor one.
+        let mut non_boolean = columns[1].clone();
+        non_boolean[8] = Fp::from(2);
+        let slices = [columns[0].as_slice(), non_boolean.as_slice()];
+        assert!(commit_glv_instances(&params, &slices).is_none());
+    }
+
+    #[cfg(feature = "multicore")]
+    #[test]
+    fn glv_instance_commitments_match_across_pool_widths() {
+        let params = Params::<EqAffine>::new(7);
+        let columns = orchard_shaped_columns(23);
+        let slices = columns.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let serial = slices
+            .iter()
+            .map(|column| commit_instance(&params, column))
+            .collect::<Vec<_>>();
+        for threads in [1, 2, 3, 4, 8] {
+            let pool = maybe_rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("test thread pool builds");
+            for count in [1, 2, 5, 23] {
+                let glv = pool.install(|| commit_glv_instances(&params, &slices[..count]));
+                assert_eq!(
+                    glv.as_deref(),
+                    Some(&serial[..count]),
+                    "threads {threads}, columns {count}"
+                );
+            }
+        }
+    }
+
+    /// Columns that repeat a first-row value (Orchard's anchor) share its
+    /// term. Covers no repeats, consecutive pairs (two-Action bundles), one
+    /// value for every column, singletons mixed with groups, non-adjacent
+    /// repeats, and a repeated zero, each against the generic commitment.
+    #[test]
+    fn glv_instance_commitments_share_repeated_first_rows() {
+        let params = Params::<EqAffine>::new(7);
+        let columns = orchard_shaped_columns(24);
+        let anchors = |pattern: &dyn Fn(usize) -> usize| {
+            let mut columns = columns.clone();
+            for (index, column) in columns.iter_mut().enumerate() {
+                let group = pattern(index);
+                column[0] = if group == usize::MAX {
+                    Fp::ZERO
+                } else {
+                    columns_value(group)
+                };
+            }
+            columns
+        };
+        fn columns_value(group: usize) -> Fp {
+            let mut bytes = [0x5a; 64];
+            bytes[..8].copy_from_slice(&(group as u64).to_le_bytes());
+            Fp::from_uniform_bytes(&bytes)
+        }
+        let patterns: [(&str, &dyn Fn(usize) -> usize); 6] = [
+            ("distinct", &|index| index),
+            ("pairs", &|index| index / 2),
+            ("one anchor", &|_| 0),
+            ("singletons and groups", &|index| {
+                if index % 3 == 0 {
+                    index
+                } else {
+                    1000 + index / 5
+                }
+            }),
+            ("interleaved", &|index| index % 4),
+            ("zero", &|index| {
+                if index % 2 == 0 { usize::MAX } else { index }
+            }),
+        ];
+        for (name, pattern) in patterns {
+            let columns = anchors(pattern);
+            let slices = columns.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let expected = slices
+                .iter()
+                .map(|column| commit_instance(&params, column))
+                .collect::<Vec<_>>();
+            let check = |label: &str| {
+                for count in [1, 2, 3, 7, slices.len()] {
+                    assert_eq!(
+                        commit_glv_instances(&params, &slices[..count]).as_deref(),
+                        Some(&expected[..count]),
+                        "{name}, {label}, {count} columns",
+                    );
+                }
+            };
+            check("current pool");
+            #[cfg(feature = "multicore")]
+            for threads in [1, 2, 3, 8] {
+                let pool = maybe_rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .expect("test thread pool builds");
+                pool.install(|| check(&format!("{threads} threads")));
+            }
+        }
+    }
+
+    #[test]
+    fn shared_first_rows_groups_only_repeated_values() {
+        let column = |value: u64| [Fp::from(value), Fp::ONE];
+        let columns = [7, 3, 7, 5, 3, 3, 9].map(column);
+        let slices = columns.iter().map(|c| &c[..]).collect::<Vec<_>>();
+        let (shared, values) = shared_first_rows(&slices);
+        assert_eq!(values.len(), 2, "3 and 7 repeat; 5 and 9 do not");
+        for (column, shared) in columns.iter().zip(&shared) {
+            match shared {
+                Some(index) => assert_eq!(values[*index], column[0]),
+                None => assert!([Fp::from(5), Fp::from(9)].contains(&column[0])),
+            }
+        }
+        assert_eq!(shared[0], shared[2]);
+        assert_eq!(shared[1], shared[4]);
+        assert_eq!(shared[1], shared[5]);
+        assert_ne!(shared[0], shared[1]);
+
+        for len in [0, 1] {
+            let (shared, values) = shared_first_rows(&slices[..len]);
+            assert_eq!(shared, std::vec![None; len]);
+            assert!(values.is_empty());
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        /// Random first-row groupings, from a few large groups to mostly
+        /// singletons, over rotated base columns (so flag masks vary), match
+        /// the generic commitment on several pool widths, where groups fall
+        /// on chunk boundaries.
+        #[test]
+        fn glv_instance_commitments_match_with_random_shared_first_rows(
+            groups in proptest::collection::vec(0u64..64, 1..=40),
+            spread in 1u64..=64,
+            rotation in 0usize..40,
+        ) {
+            let params = Params::<EqAffine>::new(7);
+            let base = orchard_shaped_columns(40);
+            let columns = groups
+                .iter()
+                .enumerate()
+                .map(|(index, group)| {
+                    let mut column = base[(index + rotation) % base.len()].clone();
+                    let mut bytes = [0xa5; 64];
+                    bytes[..8].copy_from_slice(&(group % spread).to_le_bytes());
+                    column[0] = Fp::from_uniform_bytes(&bytes);
+                    column
+                })
+                .collect::<Vec<_>>();
+            let slices = columns.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let expected = slices
+                .iter()
+                .map(|column| commit_instance(&params, column))
+                .collect::<Vec<_>>();
+            let glv = commit_glv_instances(&params, &slices);
+            proptest::prop_assert_eq!(glv.as_deref(), Some(&expected[..]));
+            #[cfg(feature = "multicore")]
+            for threads in [1, 3, 8] {
+                let pool = maybe_rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .expect("test thread pool builds");
+                let glv = pool.install(|| commit_glv_instances(&params, &slices));
+                proptest::prop_assert_eq!(glv.as_deref(), Some(&expected[..]), "{} threads", threads);
+            }
+        }
+    }
+
+    #[cfg(feature = "multicore")]
+    #[test]
+    fn parallel_instance_commitments_match_serial_lockstep() {
+        const K: u32 = 7;
+
+        let params = Params::<EqAffine>::new(K);
+        let table = InstanceFixedWindowTable::new(&params, 10);
+        let instances = (0..23u64)
+            .map(|column| {
+                (0..10u64)
+                    .map(|row| {
+                        let mut bytes = [0; 64];
+                        bytes[..8].copy_from_slice(&(column * 10 + row).to_le_bytes());
+                        bytes[8] = 0x5a;
+                        Fp::from_uniform_bytes(&bytes)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let slices = instances.iter().map(Vec::as_slice).collect::<Vec<_>>();
+
+        // Column counts below, at, and above the lockstep threshold, and ones
+        // that do not divide evenly across the pool.
+        for threads in [1, 2, 3, 4, 8] {
+            let pool = maybe_rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("test thread pool builds");
+            for columns in [0, 1, 2, 3, 4, 5, 7, 11, 23] {
+                let slices = &slices[..columns];
+                let parallel = pool.install(|| table.commit_batch_parallel(&params, slices));
+                assert_eq!(
+                    parallel,
+                    table.commit_batch(&params, slices),
+                    "threads {threads}, columns {columns}",
+                );
+            }
+        }
     }
 }

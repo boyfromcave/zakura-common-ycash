@@ -748,6 +748,58 @@ impl<F: PrimeField> VerifierExpressions<F> {
         values
     }
 
+    /// Evaluates every circuit's gate roots, interpreting two circuits per
+    /// pass so each operation is decoded once for both and their field
+    /// multiplications are independent.
+    fn evaluate_all(
+        &self,
+        common: &[F],
+        fixed: &[F],
+        advice: &[&[F]],
+        instance: &[&[F]],
+    ) -> Vec<Vec<F>> {
+        assert_eq!(advice.len(), instance.len());
+        let mut out = Vec::with_capacity(advice.len());
+        let mut pair: Vec<[F; 2]> = Vec::new();
+        let mut i = 0;
+        while i + 1 < advice.len() {
+            pair.clear();
+            pair.extend(common.iter().map(|v| [*v, *v]));
+            let (a0, a1, i0, i1) = (advice[i], advice[i + 1], instance[i], instance[i + 1]);
+            for &index in &self.per_proof {
+                let value = match self.operations[index] {
+                    VerifierExpressionOp::Constant(c) => [self.constants[c]; 2],
+                    VerifierExpressionOp::Fixed(f) => [fixed[f]; 2],
+                    VerifierExpressionOp::Advice(a) => [a0[a], a1[a]],
+                    VerifierExpressionOp::Instance(q) => [i0[q], i1[q]],
+                    VerifierExpressionOp::Negated(a) => [-pair[a][0], -pair[a][1]],
+                    VerifierExpressionOp::Sum(a, b) => {
+                        [pair[a][0] + pair[b][0], pair[a][1] + pair[b][1]]
+                    }
+                    VerifierExpressionOp::Product(a, b) => {
+                        [pair[a][0] * pair[b][0], pair[a][1] * pair[b][1]]
+                    }
+                    VerifierExpressionOp::Scaled(a, c) => {
+                        let c = self.constants[c];
+                        [pair[a][0] * c, pair[a][1] * c]
+                    }
+                    VerifierExpressionOp::Selector => {
+                        panic!("virtual selectors are removed during optimization")
+                    }
+                };
+                pair[index] = value;
+            }
+            out.push(self.roots.iter().map(|&root| pair[root][0]).collect());
+            out.push(self.roots.iter().map(|&root| pair[root][1]).collect());
+            i += 2;
+        }
+        if i < advice.len() {
+            let mut values = common.to_vec();
+            out.push(self.evaluate(&mut values, fixed, advice[i], instance[i]));
+        }
+        out
+    }
+
     fn evaluate(&self, values: &mut [F], fixed: &[F], advice: &[F], instance: &[F]) -> Vec<F> {
         assert_eq!(values.len(), self.operations.len());
         for &index in &self.per_proof {
@@ -824,6 +876,37 @@ mod verifier_expression_tests {
                     expected,
                 );
             }
+
+            // Paired evaluation matches one circuit at a time, for even and
+            // odd circuit counts.
+            let advice = (0_u64..5)
+                .map(|seed| [F::from(seed + 5), F::from(seed + 3).square()])
+                .collect::<Vec<_>>();
+            let instance = (0_u64..5)
+                .map(|seed| [F::ONE, F::ZERO, -F::from(seed + 11).square()])
+                .collect::<Vec<_>>();
+            let common = plan.common_values(&fixed_evals);
+            for circuits in 0..=advice.len() {
+                let advice = advice[..circuits]
+                    .iter()
+                    .map(|a| &a[..])
+                    .collect::<Vec<_>>();
+                let instance = instance[..circuits]
+                    .iter()
+                    .map(|i| &i[..])
+                    .collect::<Vec<_>>();
+                let expected = advice
+                    .iter()
+                    .zip(&instance)
+                    .map(|(advice, instance)| {
+                        plan.evaluate(&mut common.clone(), &fixed_evals, advice, instance)
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    plan.evaluate_all(&common, &fixed_evals, &advice, &instance),
+                    expected,
+                );
+            }
         }
 
         let empty = VerifierExpressions::<F>::compile([]);
@@ -856,6 +939,145 @@ pub struct VerifyingKey<C: CurveAffine> {
     transcript_repr: C::Scalar,
     /// Shared pure-field gate schedule; not part of [`Self::pinned`].
     verifier_expressions: Arc<VerifierExpressions<C::Scalar>>,
+    /// Where proofs' points are, learned by the batch verifier; shared by
+    /// clones and not part of [`Self::pinned`].
+    #[cfg(feature = "batch")]
+    proof_point_layouts: Arc<ProofPointLayouts>,
+}
+
+/// The byte ranges of a proof's point runs, by the number of circuit instances
+/// the proof covers.
+///
+/// A proof's sequence of point and scalar reads is fixed by the verifying key
+/// and its circuit-instance count, so the runs recorded while one proof of
+/// a shape is read completely hold for every proof of that shape, valid or
+/// not (validity is decided later, by the batch's final check). The batch
+/// verifier uses them to decode a proof's points together before reading it;
+/// a wrong layout would only cost speed, since a point read at an offset that
+/// was not decoded ahead decodes as usual.
+#[cfg(feature = "batch")]
+#[derive(Debug, Default)]
+pub(crate) struct ProofPointLayouts(std::sync::Mutex<ProofPointLayoutCache>);
+
+/// Fixed slots replaced in insertion order, so early shapes cannot pin the
+/// cache for the verifying key's lifetime.
+#[cfg(feature = "batch")]
+#[derive(Debug)]
+struct ProofPointLayoutCache {
+    layouts: [Option<ProofPointLayout>; ProofPointLayouts::MAX_SHAPES],
+    next: usize,
+}
+
+#[cfg(feature = "batch")]
+#[derive(Debug)]
+struct ProofPointLayout {
+    circuits: usize,
+    ranges: Arc<[std::ops::Range<usize>]>,
+}
+
+#[cfg(feature = "batch")]
+impl Default for ProofPointLayoutCache {
+    fn default() -> Self {
+        Self {
+            layouts: [const { None }; ProofPointLayouts::MAX_SHAPES],
+            next: 0,
+        }
+    }
+}
+
+#[cfg(feature = "batch")]
+impl<C: CurveAffine> VerifyingKey<C> {
+    pub(crate) fn proof_point_layouts(&self) -> &ProofPointLayouts {
+        &self.proof_point_layouts
+    }
+}
+
+#[cfg(feature = "batch")]
+impl ProofPointLayouts {
+    /// At most this many shapes are kept; each has at most
+    /// [`crate::MAX_CACHED_PROOF_POINT_RUNS`] runs. Orchard proofs differ only
+    /// in their action count.
+    const MAX_SHAPES: usize = 256;
+
+    pub(crate) fn get(&self, circuits: usize) -> Option<Arc<[std::ops::Range<usize>]>> {
+        let layouts = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        layouts
+            .layouts
+            .iter()
+            .flatten()
+            .find(|layout| layout.circuits == circuits)
+            .map(|layout| Arc::clone(&layout.ranges))
+    }
+
+    pub(crate) fn insert(&self, circuits: usize, ranges: Vec<std::ops::Range<usize>>) {
+        if ranges.len() > crate::MAX_CACHED_PROOF_POINT_RUNS {
+            return;
+        }
+        let mut layouts = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if layouts
+            .layouts
+            .iter()
+            .flatten()
+            .any(|layout| layout.circuits == circuits)
+        {
+            return;
+        }
+        let next = layouts.next;
+        layouts.layouts[next] = Some(ProofPointLayout {
+            circuits,
+            ranges: ranges.into(),
+        });
+        layouts.next = (next + 1) % Self::MAX_SHAPES;
+    }
+}
+
+#[cfg(all(test, feature = "batch"))]
+mod proof_point_layout_tests {
+    use super::ProofPointLayouts;
+
+    #[test]
+    fn replacement_does_not_change_in_flight_layouts() {
+        let layouts = ProofPointLayouts::default();
+        layouts.insert(0, vec![0..32, 64..96]);
+        let in_flight = layouts.get(0).unwrap();
+        // Re-learning the same shape must neither replace it nor advance
+        // the replacement cursor.
+        layouts.insert(0, std::iter::once(32..64).collect());
+        for shape in 1..ProofPointLayouts::MAX_SHAPES {
+            layouts.insert(shape, std::iter::once(shape..shape + 1).collect());
+        }
+        assert_eq!(&*layouts.get(0).unwrap(), &[0..32, 64..96]);
+        layouts.insert(
+            ProofPointLayouts::MAX_SHAPES,
+            std::iter::once(128..160).collect(),
+        );
+        assert!(layouts.get(0).is_none());
+        assert_eq!(&*in_flight, &[0..32, 64..96]);
+        let replacement = layouts.get(ProofPointLayouts::MAX_SHAPES).unwrap();
+        assert_eq!(replacement.len(), 1);
+        assert_eq!(replacement[0], 128..160);
+        assert!(layouts.get(1).is_some());
+    }
+
+    #[test]
+    fn oversized_layouts_do_not_displace_cached_shapes() {
+        let layouts = ProofPointLayouts::default();
+        let limit = crate::MAX_CACHED_PROOF_POINT_RUNS;
+        let ranges = |len| (0..len).map(|i| i * 64..i * 64 + 32).collect();
+        layouts.insert(0, ranges(limit));
+        assert_eq!(layouts.get(0).unwrap().len(), limit);
+        for shape in 1..=ProofPointLayouts::MAX_SHAPES {
+            layouts.insert(shape, ranges(limit + 1));
+            assert!(layouts.get(shape).is_none());
+        }
+        assert_eq!(layouts.get(0).unwrap().len(), limit);
+    }
 }
 
 impl<C: CurveAffine> VerifyingKey<C>
@@ -883,6 +1105,8 @@ where
             // Temporary, this is not pinned.
             transcript_repr: C::Scalar::ZERO,
             verifier_expressions,
+            #[cfg(feature = "batch")]
+            proof_point_layouts: Arc::default(),
         };
 
         let mut hasher = Blake2bParams::new()

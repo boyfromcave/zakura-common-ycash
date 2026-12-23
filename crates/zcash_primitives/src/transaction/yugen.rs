@@ -23,7 +23,7 @@ use zcash_protocol::{
     encoding::{CompactSize, Vector},
 };
 
-use super::{Authorized, Transaction, TxVersion};
+use super::{Authorized, Transaction, TransactionData, TxVersion};
 use crate::encoding::{ReadBytesExt, WriteBytesExt};
 
 /// `hashYugen`'s BLAKE2b personalization (ycashd `YUGEN_TX_HASH_PERSONALIZATION`).
@@ -161,19 +161,13 @@ pub(super) fn txid(tx: &Transaction, field: &YugenField) -> io::Result<TxId> {
     Ok(TxId::from_bytes(writer.into_hash().into()))
 }
 
-/// Finishes reading a Yugen transaction after its header: the v4 fields, then the Yugen field;
-/// the txid is [`txid`]'s.
-pub(super) fn read<R: Read>(
+/// Finishes reading a Yugen transaction's data after its header: the v4 fields, then the Yugen
+/// field. It computes no txid; a full read takes [`txid`]'s.
+pub(super) fn read_data<R: Read>(
     mut reader: R,
     consensus_branch_id: zcash_protocol::consensus::BranchId,
-) -> io::Result<Transaction> {
-    let v4 = Transaction::read_v4(
-        ::transparent::util::sha256d::HashReader::new(&mut reader),
-        TxVersion::V4,
-        consensus_branch_id,
-    )?;
-    let field = YugenField::read(&mut reader)?;
-    let mut data: super::TransactionData<Authorized> = v4.into_data();
-    data.yugen = Some(field);
-    Transaction::from_data_v4(data)
+) -> io::Result<TransactionData<Authorized>> {
+    let mut data = Transaction::read_v4_data(&mut reader, TxVersion::V4, consensus_branch_id)?;
+    data.yugen = Some(YugenField::read(&mut reader)?);
+    Ok(data)
 }

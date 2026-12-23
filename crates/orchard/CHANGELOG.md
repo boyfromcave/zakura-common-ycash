@@ -10,7 +10,77 @@ internal implementation details are not tracked here.
 
 ## [Unreleased]
 
-## [5.0.0-rc.1] - 2026-10-31
+## [5.4.0] - 2026-11-10
+
+### Added
+
+- Added `Action::batch_from_encodings`, with `ActionEncoding` and
+  `ActionDecodeError`, which builds Actions from their wire encodings,
+  decoding all of their points together and accepting exactly what
+  `Action::from_parts` accepts after one-at-a-time decoding
+  ([#731](https://github.com/zakura-core/common/pull/731)).
+
+### Changed
+
+- Batch validation with the Sensei backend now normalizes every bundle's value
+  commitments together with the binding keys and encodes statements across the
+  thread pool ([#725](https://github.com/zakura-core/common/pull/725)).
+
+## [5.3.0] - 2026-11-06
+
+### Changed
+
+- Sped up `BatchValidator::validate` for large batches on multi-threaded
+  verifiers by preparing queued bundles across the thread pool
+  ([#708](https://github.com/zakura-core/common/pull/708)).
+- Sped up `ValueCommitment::derive_public` and binding validating key
+  derivation in the Halo 2 backend using precomputed multiples of the value
+  commitment base
+  ([#712](https://github.com/zakura-core/common/pull/712)).
+
+## [5.2.0] - 2026-11-04
+
+### Changed
+
+- Sped up spend authorizing key derivation by about a third on average,
+  Orchard bundle signing by about half per spend, `append_signatures` by one
+  scalar multiplication per action, and nullifier derivation with the
+  `backend-halo2` feature by about 7%
+  ([#680](https://github.com/zakura-core/common/pull/680)).
+- With the `backend-halo2` feature, `Note::nullifier` and spend
+  authorization key randomization are now variable-time, making them about
+  33% and 3.4× faster respectively
+  ([#681](https://github.com/zakura-core/common/pull/681)).
+- Sped up encoding proof public inputs for proving and verification by reusing
+  the stored `rk` and `cv_net` points and normalizing them together, instead of
+  decoding each `rk` from bytes
+  ([#683](https://github.com/zakura-core/common/pull/683)).
+
+## [5.1.0] - 2026-11-03
+
+### Added
+
+- Added `ValueCommitment::derive_public`, the commitment to a public value with
+  a zero trapdoor. It runs in variable time with respect to the value, so it
+  must only be given public values such as a bundle's value balance
+  ([#672](https://github.com/zakura-core/common/pull/672)).
+
+### Changed
+
+- `Bundle::binding_validating_key` and the builder and PCZT IO finalizer
+  binding keys derive the value-balance commitment with
+  `ValueCommitment::derive_public`. This drops a multiplication by the zero
+  trapdoor and, on the halo2 backend, multiplies only over the value's
+  significant bits ([#672](https://github.com/zakura-core/common/pull/672)).
+- On the halo2 backend, `ValueCommitment::derive` reads the value-commitment
+  generators from precomputed constants instead of hashing to the curve on
+  every call ([#672](https://github.com/zakura-core/common/pull/672)).
+- The legacy/Halo2 backend retains computed binding-key points and already
+  decoded binding and spend authorization keys through signature batching,
+  avoiding redundant point decoding for Orchard and Ironwood
+  ([#676](https://github.com/zakura-core/common/pull/676)).
+
+## [5.0.0] - 2026-11-02
 
 ### Added
 

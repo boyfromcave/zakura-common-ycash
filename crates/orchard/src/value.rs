@@ -349,12 +349,9 @@ impl ValueCommitment {
     /// Derives a value commitment from the net value and its trapdoor.
     #[allow(non_snake_case)]
     pub fn derive(value: ValueSum, rcv: ValueCommitTrapdoor) -> Self {
-        use crate::constants::fixed_bases::{
-            VALUE_COMMITMENT_PERSONALIZATION, VALUE_COMMITMENT_R_BYTES, VALUE_COMMITMENT_V_BYTES,
-        };
-        let hasher = pallas::Point::hash_to_curve(VALUE_COMMITMENT_PERSONALIZATION);
-        let V = hasher(&VALUE_COMMITMENT_V_BYTES);
-        let R = hasher(&VALUE_COMMITMENT_R_BYTES);
+        use crate::constants::fixed_bases::{value_commit_r, value_commit_v};
+        let V = value_commit_v::generator();
+        let R = value_commit_r::generator();
         let abs_value = u64::try_from(value.0.abs()).expect("value must be in valid range");
 
         let value = if value.0.is_negative() {
@@ -366,8 +363,91 @@ impl ValueCommitment {
         ValueCommitment(V * value + R * rcv.0)
     }
 
+    /// Derives the commitment to a public `value` with a zero trapdoor.
+    ///
+    /// This equals `derive(value, ValueCommitTrapdoor::zero())`, the term a bundle's
+    /// value balance contributes to its binding validating key.
+    ///
+    /// # Security
+    ///
+    /// This may run in variable time with respect to `value`. **`value` must be public.**
+    /// Use [`ValueCommitment::derive`] for a note's value.
+    #[cfg(feature = "backend-sensei")]
+    pub fn derive_public(value: ValueSum) -> Self {
+        let magnitude = u64::try_from(value.0.abs()).expect("value must be in valid range");
+        let commitment = sensei::primitives::generators::FixedGenerator::ValueCommitV
+            .multiply(&pallas::Scalar::from(magnitude));
+        ValueCommitment(if value.0.is_negative() {
+            -commitment
+        } else {
+            commitment
+        })
+    }
+
+    /// Derives the commitment to a public `value` with a zero trapdoor.
+    ///
+    /// This equals `derive(value, ValueCommitTrapdoor::zero())`, the term a bundle's
+    /// value balance contributes to its binding validating key.
+    ///
+    /// # Security
+    ///
+    /// This runs in variable time with respect to `value`. **`value` must be public.**
+    /// Use [`ValueCommitment::derive`] for a note's value.
+    #[cfg(feature = "backend-halo2")]
+    pub fn derive_public(value: ValueSum) -> Self {
+        use crate::backend::pasta_curves::arithmetic::CurveAffine;
+        use crate::constants::fixed_bases::value_commit_v::{
+            PUBLIC_VALUE_MAGNITUDES, PUBLIC_VALUE_MULTIPLES, PUBLIC_VALUE_WINDOW_BITS,
+        };
+
+        let magnitude = u64::try_from(value.0.abs()).expect("value must be in valid range");
+        // Recode the magnitude into signed 6-bit digits and add the embedded
+        // multiple of `V` for each nonzero digit: no doublings, and a fee-sized
+        // value balance touches about three windows.
+        let mut commitment = pallas::Point::identity();
+        let mut carry = 0;
+        for (window, multiples) in PUBLIC_VALUE_MULTIPLES.iter().enumerate() {
+            let shift = window * PUBLIC_VALUE_WINDOW_BITS;
+            let mut digit = ((magnitude >> shift) & ((1 << PUBLIC_VALUE_WINDOW_BITS) - 1)) + carry;
+            // Digits above the midpoint borrow from the next window.
+            let negative = digit > PUBLIC_VALUE_MAGNITUDES as u64;
+            if negative {
+                digit = (1 << PUBLIC_VALUE_WINDOW_BITS) - digit;
+                carry = 1;
+            } else {
+                carry = 0;
+            }
+            if digit == 0 {
+                continue;
+            }
+            // `digit` is at most `PUBLIC_VALUE_MAGNITUDES`, and the embedded
+            // coordinates are pinned on-curve by the table's test.
+            let (x, y) = multiples[digit as usize - 1];
+            let multiple = <pallas::Affine as CurveAffine>::from_xy_unchecked(x, y);
+            if negative {
+                commitment -= multiple;
+            } else {
+                commitment += multiple;
+            }
+        }
+        debug_assert_eq!(carry, 0, "a 64-bit magnitude fits in the embedded windows");
+        // A negative value negates the product rather than multiplying by a
+        // full-width negated scalar.
+        ValueCommitment(if value.0.is_negative() {
+            -commitment
+        } else {
+            commitment
+        })
+    }
+
     pub(crate) fn into_bvk(self) -> redpallas::VerificationKey<Binding> {
         redpallas::VerificationKey::from_point(self.0)
+    }
+
+    /// Wraps an already-decoded Pallas point.
+    #[cfg(feature = "backend-halo2")]
+    pub(crate) fn from_point(point: pallas::Point) -> Self {
+        ValueCommitment(point)
     }
 
     /// Deserialize a value commitment from its byte representation
@@ -378,6 +458,11 @@ impl ValueCommitment {
     /// Serialize this value commitment to its canonical byte representation.
     pub fn to_bytes(&self) -> [u8; 32] {
         self.0.to_bytes()
+    }
+
+    /// The committed Pallas point.
+    pub(crate) fn point(&self) -> pallas::Point {
+        self.0
     }
 
     /// x-coordinate of this value commitment.
@@ -472,7 +557,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        BalanceError, MAX_NOTE_VALUE, ValueCommitTrapdoor, ValueCommitment, ValueSum,
+        BalanceError, MAX_NOTE_VALUE, NoteValue, ValueCommitTrapdoor, ValueCommitment, ValueSum,
         testing::{arb_note_value_bounded, arb_trapdoor, arb_value_sum_bounded},
     };
     use crate::primitives::redpallas;
@@ -506,6 +591,64 @@ mod tests {
             .into_bvk();
 
             assert_eq!(redpallas::VerificationKey::from(&bsk), bvk);
+        }
+
+        #[test]
+        fn derive_public_matches_derive_with_zero_trapdoor(
+            value in arb_value_sum_bounded(NoteValue::from_raw(MAX_NOTE_VALUE)),
+        ) {
+            assert_eq!(
+                ValueCommitment::derive_public(value).to_bytes(),
+                ValueCommitment::derive(value, ValueCommitTrapdoor::zero()).to_bytes(),
+            );
+        }
+    }
+
+    #[test]
+    fn derive_public_matches_derive_at_range_edges() {
+        let edges = [
+            0,
+            1,
+            -1,
+            2,
+            -2,
+            i128::from(u64::MAX),
+            -i128::from(u64::MAX),
+            i128::from(i64::MIN),
+            i128::from(i64::MAX),
+        ];
+        for raw in edges {
+            let value = ValueSum(raw);
+            assert_eq!(
+                ValueCommitment::derive_public(value).to_bytes(),
+                ValueCommitment::derive(value, ValueCommitTrapdoor::zero()).to_bytes(),
+                "value {raw}",
+            );
+        }
+    }
+
+    /// Small and fee-sized balances, and magnitudes around every 6-bit window
+    /// boundary of the embedded multiples, where signed digits carry into the
+    /// next window.
+    #[test]
+    fn derive_public_matches_derive_at_window_boundaries() {
+        let small = 0..=300u64;
+        let fees = [1_000, 10_000, 50_000, 100_000, 2_100_000_000_000_000];
+        let boundaries = (1..=10).flat_map(|window| {
+            let shift = 6 * window;
+            let top = 1u64 << shift;
+            let half = 1u64 << (shift - 1);
+            [top - 1, top, top + 1, half - 1, half, half + 1, top | half]
+        });
+        for magnitude in small.chain(fees).chain(boundaries) {
+            for raw in [i128::from(magnitude), -i128::from(magnitude)] {
+                let value = ValueSum(raw);
+                assert_eq!(
+                    ValueCommitment::derive_public(value).to_bytes(),
+                    ValueCommitment::derive(value, ValueCommitTrapdoor::zero()).to_bytes(),
+                    "value {raw}",
+                );
+            }
         }
     }
 }
