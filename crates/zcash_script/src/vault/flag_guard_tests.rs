@@ -7,14 +7,13 @@ use bitflags::Flags as _;
 
 use crate::interpreter::Flags;
 
-/// The only names that may use bits 10 to 14. Bit 14 is reserved (ycash6
-/// `SCRIPT_VERIFY_PQ_BONSAI`) and has no name yet.
-const YCASH_BITS: [(u32, Option<&str>); 5] = [
-    (10, Some("CHECKSEQUENCEVERIFY")),
-    (11, Some("Vault")),
-    (12, Some("PqFalcon")),
-    (13, Some("Pq")),
-    (14, None),
+/// The only names that may use bits 10 to 14.
+const YCASH_BITS: [(u32, &str); 5] = [
+    (10, "CHECKSEQUENCEVERIFY"),
+    (11, "Vault"),
+    (12, "PqFalcon"),
+    (13, "Pq"),
+    (14, "PqBonsai"),
 ];
 
 /// Every name in `Flags` with its value, a second name of one bit included (`iter_names` would
@@ -29,7 +28,7 @@ fn names() -> Vec<(&'static str, u32)> {
 #[test]
 fn sync_guard_no_two_flags_share_a_bit() {
     let names = names();
-    assert!(names.len() >= 13);
+    assert!(names.len() >= 14);
     let mut used = 0;
     for (name, bits) in &names {
         assert_eq!(bits.count_ones(), 1, "{name} is one bit");
@@ -47,6 +46,6 @@ fn sync_guard_bits_10_to_14_are_ycash_flags() {
             .filter(|(_, bits)| bits & (1 << bit) != 0)
             .map(|(name, _)| *name)
             .collect();
-        assert_eq!(found, Vec::from_iter(expected), "bit {bit}");
+        assert_eq!(found, [expected], "bit {bit}");
     }
 }
