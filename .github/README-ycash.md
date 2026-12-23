@@ -64,9 +64,9 @@ does not:
 
 | Event | Allowed |
 | --- | --- |
-| `push` | only with a `branches:` filter within `upgrade/vault` and `vaults/**`; no `branches-ignore`, no tags |
-| `pull_request` | only with a `branches:` filter (the base) within `upgrade/vault`, `vaults/**` and `kc/**` |
-| `schedule` | yes (GitHub runs it from the default branch, `upgrade/vault`, only) |
+| `push` | only with a `branches:` filter within `upgrade/pqready`, `upgrade/vault` and `vaults/**`; no `branches-ignore`, no tags |
+| `pull_request` | only with a `branches:` filter (the base) within `upgrade/pqready`, `upgrade/vault`, `vaults/**` and `kc/**` |
+| `schedule` | yes (GitHub runs it from the default branch, `upgrade/pqready`, only) |
 | `workflow_dispatch`, `workflow_call` | yes |
 | anything else | no: no `create`, `delete`, `merge_group`, `pull_request_target`, `workflow_run` |
 
@@ -77,7 +77,13 @@ or an inherited upstream branch, or a branch deletion, starts nothing. `ci.yml` 
 `workflow_dispatch`, because its path filter supports only pull request and push events;
 `ycash-check.yml` is the dispatchable check. Scheduled runs (the nightly `supply-chain.yml`,
 `semgrep.yml` and `secops.yml`, and the weekly `codeql.yml`) run from the default branch,
-`upgrade/vault`.
+`upgrade/pqready`.
+
+### Rust build caches
+
+Upstream's `.github/actions/rust-cache` (Common 5.2) restores `sccache` and `rust-cache` layers in
+`ci.yml`'s Linux jobs. Upstream writes them only on pushes to `main`; here only pushes to
+`upgrade/pqready` do, and pull requests read them. That is the fork's one edit to the action.
 
 ### `ycash-check.yml`
 
@@ -161,13 +167,13 @@ IDs to their one definition in `crates/zcash_protocol/src/consensus.rs`.
 
 ### Turning Actions on
 
-Actions are on for the fork, and its default branch is `upgrade/vault`. The steps are kept for a
+Actions are on for the fork, and its default branch is `upgrade/pqready`. The steps are kept for a
 fresh fork or a repository where they were turned off again:
 
 1. Settings → Code security: enable code scanning (for the SARIF uploads) and Dependabot security
    updates. For `semgrep.yml`'s `sync` job, allow GitHub Actions to create pull requests
    (optionally with the `SEMGREP_PR_TOKEN` secret, see `contrib/semgrep/README.md`).
-2. Set the default branch to `upgrade/vault` before relying on any scheduled run.
+2. Set the default branch to `upgrade/pqready` before relying on any scheduled run.
 3. Nothing has to be disabled: the off set lives in `.github/workflows-off/`, and every other
    workflow triggers only on the fork's branches (Triggers above).
 4. Rulesets on `upgrade/vault` (`vaults/kogany-compat` is a record since 2026-11-05, never

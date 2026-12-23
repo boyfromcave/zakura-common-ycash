@@ -11,8 +11,9 @@ runs:
   steps:
     - name: Configure compiler cache
       shell: bash
+      # zakura-common-ycash (2026-12-23): caches are written on pushes to upgrade/pqready, not `main`.
       env:
-        WRITE_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        WRITE_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/upgrade/pqready' }}
       run: |
         echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
         echo 'SCCACHE_GHA_ENABLED=true' >> "$GITHUB_ENV"
@@ -38,4 +39,4 @@ runs:
         shared-key: ${{ inputs.key }}
         add-job-id-key: false
         cache-bin: false
-        save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/upgrade/pqready' }}
