@@ -966,7 +966,7 @@ criteria = "safe-to-deploy"
 [[exemptions.serde_json]]
 version = "1.0.157"
 criteria = "safe-to-deploy"
-notes = "Accepted for this exact version, without a line audit: Zakura uses it since v1.10.2, and the version before it, 1.0.151, was exempted the same way. The next version needs a new decision."
+notes = "Accepted for this exact version, without a line audit: Zakura uses it since v1.10.0, and the version before it, 1.0.151, was exempted the same way. The next version needs a new decision."
 
 [[exemptions.serdect]]
 version = "0.2.0"
