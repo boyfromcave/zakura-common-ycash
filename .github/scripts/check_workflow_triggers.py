@@ -9,9 +9,10 @@
 Every file GitHub could run (.github/workflows/*.yml) must trigger only on the fork's own branches:
 events only push, pull_request, schedule, workflow_dispatch and workflow_call (no create, delete,
 merge_group, pull_request_target, workflow_run, ...); push only with a branches filter within
-upgrade/vault and vaults/**; pull_request only with a branches filter within upgrade/vault,
-vaults/** and kc/**; no branches-ignore, no tag pushes. Files in .github/workflows-off/ never run
-and are not checked. The same policy and reader as kogany's qa/kogany_audit.py `workflows` leg.
+upgrade/vault, upgrade/pqready and vaults/**; pull_request only with a branches filter within
+upgrade/vault, upgrade/pqready, vaults/** and kc/**; no branches-ignore, no tag
+pushes. Files in .github/workflows-off/ never run and are not checked. The same policy and reader as
+kogany's qa/kogany_audit.py `workflows` leg.
 Exit 0 when every workflow complies, 1 otherwise, 2 on an error. Stdlib only.
 """
 
@@ -29,8 +30,8 @@ class AuditError(Exception):
 
 
 ALLOWED_EVENTS = ("push", "pull_request", "schedule", "workflow_dispatch", "workflow_call")
-PUSH_BRANCHES = ("upgrade/vault", "vaults/**")
-PR_BRANCHES = ("upgrade/vault", "vaults/**", "kc/**")
+PUSH_BRANCHES = ("upgrade/vault", "upgrade/pqready", "vaults/**")
+PR_BRANCHES = ("upgrade/vault", "upgrade/pqready", "vaults/**", "kc/**")
 
 
 def _yaml_scalar(text):
