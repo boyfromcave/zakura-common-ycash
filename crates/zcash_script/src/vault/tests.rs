@@ -472,7 +472,12 @@ fn opcodes_without_flag() {
         );
         let d = S::new().d(&set_id).op(OP_CHECKSETDORMANT);
         assert_eq!(eval(&d, flags, &checker).map(|_| ()), Err(Error::BadOpcode));
-        for op in [OP_CHECKSETSIG, OP_CHECKSETDORMANT, OP_CHECKPQSIG] {
+        for op in [
+            OP_CHECKSETSIG,
+            OP_CHECKSETDORMANT,
+            OP_CHECKPQSIG,
+            OP_CHECKPQMULTISIG,
+        ] {
             assert_eq!(
                 eval(&S::new().op(op), flags, &checker).map(|_| ()),
                 Err(Error::BadOpcode)
@@ -485,12 +490,13 @@ fn opcodes_without_flag() {
             .op(OP_CHECKSETSIG)
             .op(OP_CHECKSETDORMANT)
             .op(OP_CHECKPQSIG)
+            .op(OP_CHECKPQMULTISIG)
             .op(OP_ENDIF)
             .op(OP_1);
         assert_eq!(eval(&skipped, flags, &checker).map(|s| s.len()), Ok(1));
     }
-    // 0xba-0xbf and 0xc3.. stay bad with every new flag.
-    for b in (0xba..=0xbf).chain(0xc3..=0xff) {
+    // 0xba-0xbf and 0xc4.. stay bad with every new flag.
+    for b in (0xba..=0xbf).chain(0xc4..=0xff) {
         let r = eval(&S::new().op(b), CSV | VAULT | PQ | FALCON, &checker);
         assert_eq!(r.map(|_| ()), Err(Error::BadOpcode), "byte {b:#x}");
     }
@@ -976,10 +982,12 @@ fn pq_bonsai_flag() {
     }
 }
 
-/// `OP_CHECKPQMULTISIG` is not implemented yet: under every flag it behaves as the unassigned
-/// byte 0xc4, and it adds no sigops.
+/// `OP_CHECKPQMULTISIG` without [`Flags::Pq`] behaves as the unassigned byte 0xc4, whatever
+/// the other flags; with it the opcode evaluates (here: on an empty stack). It counts towards
+/// the operation limit either way, and costs [`crate::pq_multisig::SIGOP_COST`] policy sigops,
+/// never consensus ones.
 #[test]
-fn pq_multisig_is_a_bad_opcode() {
+fn pq_multisig_without_the_flag_is_a_bad_opcode() {
     let checker = Mock {
         pq_any: true,
         ..Mock::default()
@@ -993,22 +1001,42 @@ fn pq_multisig_is_a_bad_opcode() {
             .op(OP_ENDIF)
             .op(OP_1)
     };
-    let all = CSV | VAULT | PQ | FALCON | BONSAI;
-    for flags in [Flags::empty(), PQ, PQ | FALCON, all, STANDARD | all] {
+    let all_but_pq = CSV | VAULT | FALCON | BONSAI;
+    let all = all_but_pq | PQ;
+    for flags in [
+        Flags::empty(),
+        FALCON,
+        all_but_pq,
+        STANDARD | all_but_pq,
+        PQ,
+        PQ | FALCON,
+        all,
+        STANDARD | all,
+    ] {
         let run = |s: S| eval(&s, flags, &checker).map(|st| st.len());
-        assert_eq!(run(output(OP_CHECKPQMULTISIG)), Err(Error::BadOpcode));
+        let executed = if flags.contains(PQ) {
+            // the scheme and the policy hash, no policy under them
+            Error::InvalidStackOperation(None)
+        } else {
+            Error::BadOpcode
+        };
+        assert_eq!(run(output(OP_CHECKPQMULTISIG)), Err(executed), "{flags:?}");
         // 199 with OP_IF and OP_ENDIF are the 201 counted operations; one more is too many
         for (n, expect) in [(199, Ok(1)), (200, Err(Error::OpCount))] {
             assert_eq!(run(skipped(OP_CHECKPQMULTISIG, n)), expect);
             assert_eq!(run(skipped(0xc4, n)), expect);
         }
-        // the operation limit is reported before the bad opcode
+        // the operation limit is reported before the opcode
         let over = |op| S::new().op(OP_1).raw(&[0x61; 201]).op(op);
         assert_eq!(run(over(OP_CHECKPQMULTISIG)), Err(Error::OpCount));
         assert_eq!(run(over(0xc4)), Err(Error::OpCount));
     }
     assert_eq!(*checker.pq_calls.borrow(), 0);
-    assert_eq!(output(OP_CHECKPQMULTISIG).code().pq_sig_op_count(), 0);
+    assert_eq!(
+        output(OP_CHECKPQMULTISIG).code().pq_sig_op_count(),
+        crate::pq_multisig::SIGOP_COST
+    );
+    assert_eq!(crate::pq_multisig::SIGOP_COST, 320);
     assert_eq!(output(OP_CHECKPQMULTISIG).code().sig_op_count(false), 0);
 }
 
