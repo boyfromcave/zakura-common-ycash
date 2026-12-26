@@ -1,0 +1,14 @@
+{
+ "bucket": "high",
+ "sla_days": 30,
+ "findings": [
+  {
+   "fingerprint": "51cf7644eedbbb54",
+   "rule": "python.lang.security.audit.dangerous-subprocess-use-tainted-env-args",
+   "path": "crates/pasta_curves/scripts/check_avx2_isa.py",
+   "line": 64,
+   "first_seen": "2026-12-23",
+   "due": "2027-01-22"
+  }
+ ]
+}
